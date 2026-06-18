@@ -9,6 +9,7 @@ use crate::cache;
 use crate::config::RepoConfig;
 use crate::github::types::*;
 use crate::github::GitHubClient;
+use crate::tasks::{self, Annotation, Task, TaskStatus};
 
 pub const PAGE_JUMP: usize = 20;
 
@@ -25,17 +26,41 @@ pub fn word_wrap(text: &str, max_width: usize) -> Vec<String> {
             result.push(String::new());
             continue;
         }
+        let indent_len = line.len() - line.trim_start().len();
+        let indent = &line[..indent_len];
         let mut current = String::new();
-        for word in line.split_whitespace() {
+        for word in line[indent_len..].split_whitespace() {
             if current.is_empty() {
-                current.push_str(word);
+                current.push_str(indent);
             } else if current.len() + 1 + word.len() <= max_width {
                 current.push(' ');
                 current.push_str(word);
+                continue;
             } else {
                 result.push(std::mem::take(&mut current));
-                current.push_str(word);
+                current.push_str(indent);
             }
+            // A single word longer than max_width can't be wrapped on a word
+            // boundary; hard-break it so the line count we compute (used for
+            // scroll bounds) matches what the terminal actually renders —
+            // ratatui's Paragraph wrap would otherwise split it for us, behind
+            // our back, desyncing total_lines from the visible content.
+            let mut rest = word;
+            while current.len() + rest.len() > max_width && max_width > current.len() {
+                let avail = max_width - current.len();
+                let mut split = avail.min(rest.len());
+                while split > 0 && !rest.is_char_boundary(split) {
+                    split -= 1;
+                }
+                if split == 0 {
+                    break;
+                }
+                let (chunk, remainder) = rest.split_at(split);
+                current.push_str(chunk);
+                result.push(std::mem::take(&mut current));
+                rest = remainder;
+            }
+            current.push_str(rest);
         }
         if !current.is_empty() {
             result.push(current);
@@ -46,6 +71,52 @@ pub fn word_wrap(text: &str, max_width: usize) -> Vec<String> {
     }
     result
 }
+
+/// Wrap width for a section indented by `indent` spaces at render time, given
+/// the actual viewport width. Capped at `BODY_WRAP_WIDTH` for readability on
+/// wide terminals, but never wider than what the viewport can actually show —
+/// otherwise ratatui's own line wrapping kicks in at render time and produces
+/// more visual rows than `compute_layout` counted, desyncing scroll bounds.
+pub fn wrap_width(view_width: u16, indent: usize) -> usize {
+    (view_width as usize).saturating_sub(indent).clamp(10, BODY_WRAP_WIDTH)
+}
+
+/// Greedily packs items of known display width onto as few lines as possible
+/// without exceeding `max_width`, with `prefix_width` consumed up front (the
+/// label like `"Labels:     "` on the first line only — continuation lines
+/// are assumed to be indented by the caller to the same width). A single item
+/// wider than `max_width` on its own still gets its own line. Returns the
+/// item indices belonging to each output line.
+///
+/// Shared by `compute_layout` (which only needs `.len()` of the result) and
+/// the renderer (which groups items identically when building spans), so a
+/// metadata line with many assignees/labels/reviews/checks can never
+/// silently wrap into more visual rows than `compute_layout` counted — the
+/// same class of bug fixed for body text by `word_wrap`/`wrap_width` above.
+pub fn pack_metadata_items(prefix_width: usize, item_widths: &[usize], max_width: usize) -> Vec<Vec<usize>> {
+    let mut lines: Vec<Vec<usize>> = vec![];
+    let mut current: Vec<usize> = vec![];
+    let mut current_width = prefix_width;
+    for (idx, &w) in item_widths.iter().enumerate() {
+        if !current.is_empty() && current_width + w > max_width {
+            lines.push(std::mem::take(&mut current));
+            current_width = 0;
+        }
+        current_width += w;
+        current.push(idx);
+    }
+    if !current.is_empty() || lines.is_empty() {
+        lines.push(current);
+    }
+    lines
+}
+
+/// Extra blank lines appended to the end of the issue/PR detail document.
+/// Acts as a safety margin: if any line ever silently wraps into more visual
+/// rows than `compute_layout` counted (e.g. an edge case we haven't wrapped
+/// explicitly), this padding still lets the user scroll the true last line
+/// of content into view instead of getting stuck just short of it.
+pub const DETAIL_BOTTOM_PADDING: u16 = 32;
 
 /// One file's entry in a PR diff: where it starts in the rendered diff lines
 /// (so the file panel can jump the scroll position there) and its +/- counts.
@@ -303,12 +374,70 @@ pub fn summarize_checks(checks: &[PrCheckItem]) -> Option<CheckSummary> {
     Some(summary)
 }
 
+/// Exact per-item display text for the "Reviews:" metadata line, in the same
+/// order it's rendered (approved, then changes requested, then commented).
+/// Shared by `compute_layout` (widths only) and the renderer (text + a
+/// per-range color derived from `summary.approved.len()` etc.) so a PR with
+/// many reviewers can't desync line counting from rendering.
+pub fn review_summary_item_texts(summary: &ReviewSummary) -> Vec<String> {
+    let mut items = vec![];
+    for login in &summary.approved {
+        items.push(format!("✓ {}  ", login));
+    }
+    for login in &summary.changes_requested {
+        items.push(format!("✗ {}  ", login));
+    }
+    for login in &summary.commented {
+        items.push(format!("💬 {}  ", login));
+    }
+    items
+}
+
+/// Exact per-item display text for the "Checks:" metadata line (success
+/// count, pending count, then one item per failing check). Same sharing
+/// rationale as `review_summary_item_texts` — a PR with many failing checks
+/// can't desync line counting from rendering.
+pub fn check_summary_item_texts(summary: &CheckSummary) -> Vec<String> {
+    let mut items = vec![];
+    if summary.success > 0 {
+        items.push(format!("✓ {} passed  ", summary.success));
+    }
+    if summary.pending > 0 {
+        items.push(format!("⏳ {} pending  ", summary.pending));
+    }
+    for name in &summary.failing {
+        items.push(format!("✗ {}  ", name));
+    }
+    items
+}
+
+/// Groups PR review comments into threads sorted by (path, line).
+/// Each entry is `(path, line, sorted_comments_in_thread)`.
+pub fn pr_review_threads(comments: &[PrReviewComment]) -> Vec<(String, u32, Vec<&PrReviewComment>)> {
+    let mut map: HashMap<u64, Vec<&PrReviewComment>> = HashMap::new();
+    for c in comments {
+        map.entry(c.in_reply_to_id.unwrap_or(c.id)).or_default().push(c);
+    }
+    let mut threads: Vec<(String, u32, Vec<&PrReviewComment>)> = map
+        .into_values()
+        .filter_map(|mut cs| {
+            cs.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+            let root = cs.iter().find(|c| c.in_reply_to_id.is_none()).or_else(|| cs.first())?;
+            let line = root.line.or(root.original_line)?;
+            Some((root.path.clone(), line, cs))
+        })
+        .collect();
+    threads.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+    threads
+}
+
 #[derive(Debug, Clone, PartialEq)]
 #[allow(dead_code)]
 pub enum Screen {
-    RepoSelect,
+    Work,
     IssueList,
     IssueDetail,
+    PrDetail,
     TemplateSelect,
     CreateIssue,
     // These are kept for potential direct access but IssueDetail now uses overlays instead.
@@ -316,6 +445,14 @@ pub enum Screen {
     AddComment,
     ThreadView,
     PrDiffView,
+    TaskDetail,
+}
+
+/// Which tab is active on the home screen.
+#[derive(Debug, Clone, PartialEq)]
+pub enum HomeTab {
+    Work,
+    Repos,
 }
 
 /// Which tab is active in the issue list screen.
@@ -411,6 +548,41 @@ pub struct TreeRow {
 pub enum GroupedListRow {
     AssigneeHeader(String),
     Issue(usize),  // index into App::issues
+}
+
+/// A GitHub issue assigned to the current user, pooled from a repo's local
+/// cache for display in the Work tab. `repo_idx` records which `App::repos`
+/// entry it came from so opening it can set `selected_repo` correctly.
+pub struct AssignedIssueRef {
+    pub repo_idx: usize,
+    pub issue: Issue,
+}
+
+/// A row in the Work tab's list (Today section + grouped completed-task history).
+pub enum WorkListRow {
+    SectionHeader(String),
+    AssignedIssue(usize),  // index into App::work_assigned_issues
+    Task(usize),           // index into App::tasks — incomplete/in-progress
+    CompletedTask(usize),  // index into App::tasks — terminal status
+}
+
+/// Which inline overlay is active in the task detail view.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TaskDetailOverlay {
+    None,
+    Title,
+    Labels,
+    Status,
+    Annotation,
+}
+
+/// A row in the task detail view's list.
+pub enum TaskDetailRow {
+    Title,
+    Status,
+    Labels,
+    AnnotationsHeader,
+    Annotation(usize),
 }
 
 /// Modals that float over the issue list.
@@ -583,6 +755,11 @@ pub struct App {
     pub detail_scroll: u16,
     pub detail_cursor: u16,
     pub detail_view_height: u16,
+    /// Wrapping width available for body text in the detail document — the
+    /// actual terminal content width, kept in sync each tick. `compute_layout`
+    /// and `build_issue_document` must both wrap against this (not a fixed
+    /// constant) or their line counts diverge from what's actually rendered.
+    pub detail_view_width: u16,
     pub detail_layout: DocLayout,
     pub detail_overlay: DetailOverlay,
     pub detail_overlay_insert: bool,
@@ -643,6 +820,27 @@ pub struct App {
     // Navigation stack: previous issue detail states when drilling into sub-issues
     pub detail_history: Vec<DetailSnapshot>,
 
+    // Work tab (home screen)
+    pub home_tab: HomeTab,
+    pub tasks: Vec<Task>,
+    pub work_assigned_issues: Vec<AssignedIssueRef>,
+    pub work_list_state: ListState,
+    pub new_task_active: bool,
+    pub new_task_input: TextArea<'static>,
+
+    // Task detail screen
+    pub current_task: Option<usize>,
+    pub task_detail_state: ListState,
+    pub task_detail_overlay: TaskDetailOverlay,
+    pub task_detail_overlay_insert: bool,
+    pub task_title_edit: TextArea<'static>,
+    pub task_labels_edit: TextArea<'static>,
+    pub task_annotation_input: TextArea<'static>,
+    pub task_status_modal_state: ListState,
+    /// Set (to the task's index) while the "delete task?" confirmation
+    /// prompt is up — reachable from both the Work tab list and Task Detail.
+    pub confirm_delete_task: Option<usize>,
+
     pub github: GitHubClient,
 }
 
@@ -652,13 +850,8 @@ impl App {
         if !repos.is_empty() {
             repo_list_state.select(Some(0));
         }
-        let initial_screen = if repos.len() == 1 {
-            Screen::IssueList
-        } else {
-            Screen::RepoSelect
-        };
         Self {
-            screen: initial_screen,
+            screen: Screen::Work,
             should_quit: false,
             input_mode: InputMode::Normal,
             show_help: false,
@@ -719,6 +912,7 @@ impl App {
             detail_scroll: 0,
             detail_cursor: 0,
             detail_view_height: 20,
+            detail_view_width: BODY_WRAP_WIDTH as u16,
             detail_layout: DocLayout::default(),
             detail_overlay: DetailOverlay::None,
             detail_overlay_insert: false,
@@ -761,6 +955,21 @@ impl App {
             sub_issues_loading: false,
             sub_issues_rx: None,
             detail_history: vec![],
+            home_tab: HomeTab::Work,
+            tasks: vec![],
+            work_assigned_issues: vec![],
+            work_list_state: ListState::default(),
+            new_task_active: false,
+            new_task_input: TextArea::default(),
+            current_task: None,
+            task_detail_state: ListState::default(),
+            task_detail_overlay: TaskDetailOverlay::None,
+            task_detail_overlay_insert: false,
+            task_title_edit: TextArea::default(),
+            task_labels_edit: TextArea::default(),
+            task_annotation_input: TextArea::default(),
+            task_status_modal_state: ListState::default(),
+            confirm_delete_task: None,
             github,
         }
     }
@@ -837,6 +1046,92 @@ impl App {
                 rows.push(GroupedListRow::Issue(idx));
             }
         }
+        rows
+    }
+
+    /// Reloads local tasks from disk and re-pools "assigned to me" issues from
+    /// every configured repo's local issue cache (no network calls — the Work
+    /// tab is a view over data already fetched for the per-repo issue lists).
+    pub fn refresh_work_data(&mut self) {
+        self.tasks = tasks::load();
+        let mut pooled: Vec<AssignedIssueRef> = vec![];
+        if let Some(me) = &self.current_user {
+            for (repo_idx, r) in self.repos.iter().enumerate() {
+                if let Some(issues) = cache::load(&r.owner, &r.name) {
+                    for issue in issues {
+                        if issue.state == "open" && issue.assignees.iter().any(|a| &a.login == me) {
+                            pooled.push(AssignedIssueRef { repo_idx, issue });
+                        }
+                    }
+                }
+            }
+        }
+        pooled.sort_by(|a, b| b.issue.updated_at.cmp(&a.issue.updated_at));
+        self.work_assigned_issues = pooled;
+
+        if self.work_list_state.selected().is_none() {
+            let rows = self.build_work_rows();
+            self.work_list_state.select(first_work_row(&rows));
+        }
+    }
+
+    /// Builds the Work tab's flat row list: a "Today" section (assigned
+    /// issues, then incomplete/in-progress tasks) followed by up to 5 days of
+    /// completed-task history, grouped by completion date (most recent first).
+    pub fn build_work_rows(&self) -> Vec<WorkListRow> {
+        let mut rows = vec![WorkListRow::SectionHeader("Today".into())];
+        for i in 0..self.work_assigned_issues.len() {
+            rows.push(WorkListRow::AssignedIssue(i));
+        }
+
+        let mut incomplete: Vec<usize> = self
+            .tasks
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| !t.status.is_terminal())
+            .map(|(i, _)| i)
+            .collect();
+        incomplete.sort_by_key(|&i| {
+            let prio = match self.tasks[i].status {
+                TaskStatus::InProgress => 0,
+                TaskStatus::Blocked => 1,
+                TaskStatus::NotStarted => 2,
+                TaskStatus::Done | TaskStatus::NotDoing => 3,
+            };
+            (prio, std::cmp::Reverse(self.tasks[i].updated_at.clone()))
+        });
+        for i in incomplete {
+            rows.push(WorkListRow::Task(i));
+        }
+
+        let today = today_date_string();
+        for offset in 0..5i64 {
+            let day = date_offset_string(&today, offset);
+            let mut completed: Vec<usize> = self
+                .tasks
+                .iter()
+                .enumerate()
+                .filter(|(_, t)| {
+                    t.status.is_terminal()
+                        && t.completed_at.as_deref().map(|c| c.get(..10).unwrap_or(c) == day.as_str()).unwrap_or(false)
+                })
+                .map(|(i, _)| i)
+                .collect();
+            if completed.is_empty() {
+                continue;
+            }
+            completed.sort_by(|&a, &b| self.tasks[b].completed_at.cmp(&self.tasks[a].completed_at));
+            let label = match offset {
+                0 => "Today".to_string(),
+                1 => "Yesterday".to_string(),
+                _ => day.clone(),
+            };
+            rows.push(WorkListRow::SectionHeader(label));
+            for i in completed {
+                rows.push(WorkListRow::CompletedTask(i));
+            }
+        }
+
         rows
     }
 
@@ -1241,16 +1536,26 @@ impl App {
         // Metadata: 1 line for author/date/state
         lnum += 1;
         if !issue.assignees.is_empty() {
-            lnum += 1;
+            let widths: Vec<usize> = issue.assignees.iter().map(|u| u.login.len() + 2).collect();
+            let packed = pack_metadata_items(12, &widths, wrap_width(self.detail_view_width, 0));
+            lnum += packed.len() as u16;
         }
         if !issue.labels.is_empty() {
-            lnum += 1;
+            let widths: Vec<usize> = issue.labels.iter().map(|l| l.name.len() + 3).collect();
+            let packed = pack_metadata_items(12, &widths, wrap_width(self.detail_view_width, 0));
+            lnum += packed.len() as u16;
         }
-        if summarize_reviews(&self.pr_reviews).is_some() {
-            lnum += 1;
+        if let Some(summary) = summarize_reviews(&self.pr_reviews) {
+            let items = review_summary_item_texts(&summary);
+            let widths: Vec<usize> = items.iter().map(|s| s.len()).collect();
+            let packed = pack_metadata_items(12, &widths, wrap_width(self.detail_view_width, 0));
+            lnum += packed.len() as u16;
         }
-        if summarize_checks(&self.pr_checks).is_some() {
-            lnum += 1;
+        if let Some(summary) = summarize_checks(&self.pr_checks) {
+            let items = check_summary_item_texts(&summary);
+            let widths: Vec<usize> = items.iter().map(|s| s.len()).collect();
+            let packed = pack_metadata_items(12, &widths, wrap_width(self.detail_view_width, 0));
+            lnum += packed.len() as u16;
         }
         lnum += 1; // blank
 
@@ -1272,7 +1577,7 @@ impl App {
         let body_lines = if body.trim().is_empty() {
             1usize
         } else {
-            word_wrap(body, BODY_WRAP_WIDTH).len()
+            word_wrap(body, wrap_width(self.detail_view_width, 2)).len()
         };
         lnum += body_lines as u16;
         let body_end = lnum - 1;
@@ -1296,6 +1601,22 @@ impl App {
             }
         }
 
+        // Review Comments
+        let review_threads = pr_review_threads(&self.pr_review_comments);
+        if !review_threads.is_empty() {
+            lnum += 1; // separator
+            for (path, line, thread_comments) in &review_threads {
+                let header = format!("{}:{}", path, line);
+                lnum += word_wrap(&header, wrap_width(self.detail_view_width, 2)).len() as u16; // path:line header
+                for c in thread_comments {
+                    lnum += 1; // author/date
+                    let clines = if c.body.trim().is_empty() { 1 } else { word_wrap(&c.body, wrap_width(self.detail_view_width, 6)).len() };
+                    lnum += clines as u16;
+                }
+                lnum += 1; // blank
+            }
+        }
+
         // Activity
         if !self.timeline.is_empty() {
             lnum += 1; // separator
@@ -1303,7 +1624,7 @@ impl App {
                 match &event.kind {
                     TimelineEventKind::Comment { body, .. } => {
                         lnum += 1; // header
-                        let clines = if body.trim().is_empty() { 1 } else { word_wrap(body, BODY_WRAP_WIDTH).len() };
+                        let clines = if body.trim().is_empty() { 1 } else { word_wrap(body, wrap_width(self.detail_view_width, 3)).len() };
                         lnum += clines as u16;
                         lnum += 1; // blank
                     }
@@ -1311,7 +1632,8 @@ impl App {
                     | TimelineEventKind::Connected { title, .. } => {
                         lnum += 1;
                         if !title.is_empty() {
-                            lnum += 1;
+                            let quoted = format!("\"{}\"", title);
+                            lnum += word_wrap(&quoted, wrap_width(self.detail_view_width, 3)).len() as u16;
                         }
                         lnum += 1; // blank
                     }
@@ -1324,12 +1646,22 @@ impl App {
                     TimelineEventKind::Assigned { .. }
                     | TimelineEventKind::Unassigned { .. }
                     | TimelineEventKind::Labeled { .. }
-                    | TimelineEventKind::Unlabeled { .. } => {
+                    | TimelineEventKind::Unlabeled { .. }
+                    | TimelineEventKind::ReviewRequested { .. } => {
                         lnum += 1;
+                    }
+                    TimelineEventKind::Reviewed { body, .. } => {
+                        lnum += 1; // header line
+                        if !body.trim().is_empty() {
+                            lnum += word_wrap(body, wrap_width(self.detail_view_width, 3)).len() as u16;
+                        }
+                        lnum += 1; // blank
                     }
                 }
             }
         }
+
+        lnum += DETAIL_BOTTOM_PADDING;
 
         DocLayout {
             title_line,
@@ -1393,6 +1725,7 @@ impl App {
         self.timeline = vec![];
         self.project_fields = vec![];
         self.pr_reviews = vec![];
+        self.pr_review_comments = vec![];
         self.pr_head_sha = String::new();
         self.pr_node_id = String::new();
         self.pr_checks = vec![];
@@ -1415,6 +1748,10 @@ impl App {
         if is_pr {
             match self.github.get_pr_reviews(&owner, &repo, number).await {
                 Ok(reviews) => self.pr_reviews = reviews,
+                Err(_) => {}
+            }
+            match self.github.list_pr_review_comments(&owner, &repo, number).await {
+                Ok(comments) => self.pr_review_comments = comments,
                 Err(_) => {}
             }
             self.fetch_pr_checks(&owner, &repo, number).await;
@@ -1461,6 +1798,11 @@ impl App {
                 Ok(reviews) => self.pr_reviews = reviews,
                 Err(_) => {}
             }
+            self.pr_review_comments = vec![];
+            match self.github.list_pr_review_comments(&owner, &repo, number).await {
+                Ok(comments) => self.pr_review_comments = comments,
+                Err(_) => {}
+            }
             self.pr_head_sha = String::new();
             self.pr_node_id = String::new();
             self.pr_checks = vec![];
@@ -1505,21 +1847,202 @@ impl App {
         self.error = None;
 
         match self.screen.clone() {
-            Screen::RepoSelect => self.handle_repo_select(key).await,
+            Screen::Work => self.handle_work(key).await,
             Screen::IssueList => self.handle_issue_list(key).await,
             Screen::IssueDetail => self.handle_issue_detail(key).await,
+            Screen::PrDetail => self.handle_pr_detail(key).await,
             Screen::TemplateSelect => self.handle_template_select(key).await,
             Screen::CreateIssue => self.handle_create_issue(key).await,
             Screen::EditIssue => self.handle_edit_issue(key).await,
             Screen::AddComment => self.handle_add_comment(key).await,
             Screen::ThreadView => self.handle_thread_view(key).await,
             Screen::PrDiffView => self.handle_pr_diff_view(key).await,
+            Screen::TaskDetail => self.handle_task_detail(key).await,
         }
     }
 
     // ── Screen handlers ───────────────────────────────────────────────────────
 
-    async fn handle_repo_select(&mut self, key: KeyEvent) -> Result<()> {
+    async fn handle_work(&mut self, key: KeyEvent) -> Result<()> {
+        if self.confirm_delete_task.is_some() {
+            return self.handle_confirm_delete_task(key).await;
+        }
+        if self.new_task_active {
+            return self.handle_new_task_overlay(key).await;
+        }
+        if self.task_detail_overlay == TaskDetailOverlay::Annotation {
+            return self.handle_task_annotation_overlay(key).await;
+        }
+        if key.code == KeyCode::Tab {
+            self.home_tab = match self.home_tab {
+                HomeTab::Work => HomeTab::Repos,
+                HomeTab::Repos => HomeTab::Work,
+            };
+            return Ok(());
+        }
+        match self.home_tab {
+            HomeTab::Repos => self.handle_repos_tab(key).await,
+            HomeTab::Work => self.handle_work_tab(key).await,
+        }
+    }
+
+    async fn handle_work_tab(&mut self, key: KeyEvent) -> Result<()> {
+        let rows = self.build_work_rows();
+        match key.code {
+            KeyCode::Char('q') | KeyCode::Backspace => self.should_quit = true,
+            KeyCode::Char('j') | KeyCode::Down => {
+                let i = self.work_list_state.selected().unwrap_or(0);
+                self.work_list_state.select(Some(next_work_row(&rows, i)));
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                let i = self.work_list_state.selected().unwrap_or(0);
+                self.work_list_state.select(Some(prev_work_row(&rows, i)));
+            }
+            KeyCode::Char('g') => {
+                if let Some(i) = first_work_row(&rows) {
+                    self.work_list_state.select(Some(i));
+                }
+            }
+            KeyCode::Char('G') => {
+                if let Some(i) = rows.iter().rposition(|r| {
+                    matches!(r, WorkListRow::AssignedIssue(_) | WorkListRow::Task(_) | WorkListRow::CompletedTask(_))
+                }) {
+                    self.work_list_state.select(Some(i));
+                }
+            }
+            KeyCode::Enter => {
+                let selected = self.work_list_state.selected().and_then(|i| rows.get(i));
+                match selected {
+                    Some(WorkListRow::AssignedIssue(i)) => {
+                        if let Some(r) = self.work_assigned_issues.get(*i) {
+                            let issue = r.issue.clone();
+                            self.selected_repo = r.repo_idx;
+                            self.detail_history = vec![];
+                            self.load_issue_detail(issue).await?;
+                            self.screen = self.detail_screen_for_current();
+                        }
+                    }
+                    Some(WorkListRow::Task(i)) | Some(WorkListRow::CompletedTask(i)) => {
+                        self.current_task = Some(*i);
+                        self.task_detail_state.select(Some(0));
+                        self.task_detail_overlay = TaskDetailOverlay::None;
+                        self.screen = Screen::TaskDetail;
+                    }
+                    _ => {}
+                }
+            }
+            KeyCode::Char(' ') => {
+                let idx = match self.work_list_state.selected().and_then(|i| rows.get(i)) {
+                    Some(WorkListRow::Task(i)) => Some(*i),
+                    Some(WorkListRow::CompletedTask(i)) => Some(*i),
+                    _ => None,
+                };
+                if let Some(idx) = idx {
+                    self.cycle_task_status(idx);
+                }
+            }
+            KeyCode::Char('n') => {
+                self.new_task_active = true;
+                self.new_task_input = TextArea::default();
+            }
+            KeyCode::Char('a') => {
+                let idx = match self.work_list_state.selected().and_then(|i| rows.get(i)) {
+                    Some(WorkListRow::Task(i)) => Some(*i),
+                    Some(WorkListRow::CompletedTask(i)) => Some(*i),
+                    _ => None,
+                };
+                if let Some(idx) = idx {
+                    self.current_task = Some(idx);
+                    self.open_task_annotation_overlay();
+                }
+            }
+            KeyCode::Char('D') => {
+                let idx = match self.work_list_state.selected().and_then(|i| rows.get(i)) {
+                    Some(WorkListRow::Task(i)) => Some(*i),
+                    Some(WorkListRow::CompletedTask(i)) => Some(*i),
+                    _ => None,
+                };
+                if let Some(idx) = idx {
+                    self.confirm_delete_task = Some(idx);
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn cycle_task_status(&mut self, idx: usize) {
+        let Some(task) = self.tasks.get_mut(idx) else { return };
+        task.status = task.status.cycle();
+        task.updated_at = tasks::now();
+        task.completed_at = if task.status.is_terminal() { Some(tasks::now()) } else { None };
+        let _ = tasks::save(&self.tasks);
+    }
+
+    /// Removes task `idx`, persists, and snaps `work_list_state`'s selection
+    /// back onto a valid row (the row list shrinks/reshuffles once the task
+    /// is gone, so the old selected index may now be out of range or land on
+    /// a header).
+    fn delete_task(&mut self, idx: usize) {
+        if idx >= self.tasks.len() {
+            return;
+        }
+        self.tasks.remove(idx);
+        let _ = tasks::save(&self.tasks);
+        let rows = self.build_work_rows();
+        let from = self.work_list_state.selected().unwrap_or(0).min(rows.len().saturating_sub(1));
+        self.work_list_state.select(nearest_work_row(&rows, from));
+    }
+
+    async fn handle_confirm_delete_task(&mut self, key: KeyEvent) -> Result<()> {
+        let Some(idx) = self.confirm_delete_task else { return Ok(()) };
+        if matches!(key.code, KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter) {
+            self.delete_task(idx);
+            if self.screen == Screen::TaskDetail {
+                self.current_task = None;
+                self.screen = Screen::Work;
+            }
+        }
+        self.confirm_delete_task = None;
+        Ok(())
+    }
+
+    async fn handle_new_task_overlay(&mut self, key: KeyEvent) -> Result<()> {
+        match key.code {
+            KeyCode::Esc => {
+                self.new_task_active = false;
+            }
+            KeyCode::Backspace if self.new_task_input.lines().join("").is_empty() => {
+                self.new_task_active = false;
+            }
+            KeyCode::Enter => {
+                let title = self.new_task_input.lines().join("").trim().to_string();
+                if !title.is_empty() {
+                    let id = self.tasks.iter().map(|t| t.id).max().unwrap_or(0) + 1;
+                    let now = tasks::now();
+                    self.tasks.push(Task {
+                        id,
+                        title,
+                        status: TaskStatus::NotStarted,
+                        labels: vec![],
+                        annotations: vec![],
+                        created_at: now.clone(),
+                        updated_at: now,
+                        completed_at: None,
+                    });
+                    let _ = tasks::save(&self.tasks);
+                }
+                self.new_task_active = false;
+            }
+            _ => {
+                let input = tui_textarea::Input::from(key);
+                self.new_task_input.input(input);
+            }
+        }
+        Ok(())
+    }
+
+    async fn handle_repos_tab(&mut self, key: KeyEvent) -> Result<()> {
         match key.code {
             KeyCode::Char('q') | KeyCode::Backspace => self.should_quit = true,
             KeyCode::Char('j') | KeyCode::Down => {
@@ -1542,6 +2065,257 @@ impl App {
                     self.screen = Screen::IssueList;
                     self.load_from_cache();
                 }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    async fn handle_task_detail(&mut self, key: KeyEvent) -> Result<()> {
+        if self.confirm_delete_task.is_some() {
+            return self.handle_confirm_delete_task(key).await;
+        }
+        if self.task_detail_overlay != TaskDetailOverlay::None {
+            return self.handle_task_detail_overlay(key).await;
+        }
+        let Some(idx) = self.current_task else {
+            self.screen = Screen::Work;
+            return Ok(());
+        };
+        let Some(task) = self.tasks.get(idx) else {
+            self.screen = Screen::Work;
+            return Ok(());
+        };
+        let rows = build_task_detail_rows(task);
+        match key.code {
+            KeyCode::Char('q') | KeyCode::Backspace => {
+                self.screen = Screen::Work;
+            }
+            KeyCode::Char('j') | KeyCode::Down => {
+                let i = self.task_detail_state.selected().unwrap_or(0);
+                self.task_detail_state.select(Some((i + 1).min(rows.len().saturating_sub(1))));
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                let i = self.task_detail_state.selected().unwrap_or(0);
+                self.task_detail_state.select(Some(i.saturating_sub(1)));
+            }
+            KeyCode::Char('g') => self.task_detail_state.select(Some(0)),
+            KeyCode::Char('G') => self.task_detail_state.select(Some(rows.len().saturating_sub(1))),
+            KeyCode::Char(' ') => self.cycle_task_status(idx),
+            KeyCode::Char('a') => self.open_task_annotation_overlay(),
+            KeyCode::Char('D') => {
+                self.confirm_delete_task = Some(idx);
+            }
+            KeyCode::Enter => {
+                let row = self.task_detail_state.selected().and_then(|i| rows.get(i));
+                match row {
+                    Some(TaskDetailRow::Title) => self.open_task_title_overlay(),
+                    Some(TaskDetailRow::Status) => self.open_task_status_overlay(),
+                    Some(TaskDetailRow::Labels) => self.open_task_labels_overlay(),
+                    Some(TaskDetailRow::AnnotationsHeader) => self.open_task_annotation_overlay(),
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    async fn handle_task_detail_overlay(&mut self, key: KeyEvent) -> Result<()> {
+        match self.task_detail_overlay {
+            TaskDetailOverlay::Title => self.handle_task_title_overlay(key).await,
+            TaskDetailOverlay::Labels => self.handle_task_labels_overlay(key).await,
+            TaskDetailOverlay::Status => self.handle_task_status_overlay(key).await,
+            TaskDetailOverlay::Annotation => self.handle_task_annotation_overlay(key).await,
+            TaskDetailOverlay::None => Ok(()),
+        }
+    }
+
+    fn open_task_title_overlay(&mut self) {
+        let Some(task) = self.current_task.and_then(|i| self.tasks.get(i)) else { return };
+        self.task_title_edit = TextArea::new(vec![task.title.clone()]);
+        self.task_detail_overlay = TaskDetailOverlay::Title;
+        self.task_detail_overlay_insert = false;
+    }
+
+    fn open_task_labels_overlay(&mut self) {
+        let Some(task) = self.current_task.and_then(|i| self.tasks.get(i)) else { return };
+        self.task_labels_edit = TextArea::new(vec![task.labels.join(", ")]);
+        self.task_detail_overlay = TaskDetailOverlay::Labels;
+        self.task_detail_overlay_insert = false;
+    }
+
+    fn open_task_annotation_overlay(&mut self) {
+        if self.current_task.is_none() {
+            return;
+        }
+        self.task_annotation_input = TextArea::default();
+        self.task_detail_overlay = TaskDetailOverlay::Annotation;
+        self.task_detail_overlay_insert = false;
+    }
+
+    fn open_task_status_overlay(&mut self) {
+        let Some(task) = self.current_task.and_then(|i| self.tasks.get(i)) else { return };
+        let idx = TaskStatus::all().iter().position(|s| s == &task.status).unwrap_or(0);
+        self.task_status_modal_state.select(Some(idx));
+        self.task_detail_overlay = TaskDetailOverlay::Status;
+    }
+
+    async fn handle_task_title_overlay(&mut self, key: KeyEvent) -> Result<()> {
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('s') {
+            return self.save_task_title_overlay();
+        }
+        if self.task_detail_overlay_insert {
+            match key.code {
+                KeyCode::Esc => self.task_detail_overlay_insert = false,
+                _ => { self.task_title_edit.input(tui_textarea::Input::from(key)); }
+            }
+        } else {
+            let mut pending = self.normal_pending.take();
+            let action = apply_vim_normal(&mut self.task_title_edit, key, &mut pending);
+            self.normal_pending = pending;
+            match action {
+                VimAction::EnterInsert => self.task_detail_overlay_insert = true,
+                VimAction::Cancel => {
+                    self.task_detail_overlay = TaskDetailOverlay::None;
+                    self.task_detail_overlay_insert = false;
+                }
+                VimAction::Stay => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn save_task_title_overlay(&mut self) -> Result<()> {
+        let Some(idx) = self.current_task else { return Ok(()) };
+        let new_title = self.task_title_edit.lines().join("").trim().to_string();
+        if new_title.is_empty() {
+            self.error = Some("Title cannot be empty".into());
+            return Ok(());
+        }
+        if let Some(task) = self.tasks.get_mut(idx) {
+            task.title = new_title;
+            task.updated_at = tasks::now();
+        }
+        let _ = tasks::save(&self.tasks);
+        self.task_detail_overlay = TaskDetailOverlay::None;
+        self.task_detail_overlay_insert = false;
+        Ok(())
+    }
+
+    async fn handle_task_labels_overlay(&mut self, key: KeyEvent) -> Result<()> {
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('s') {
+            return self.save_task_labels_overlay();
+        }
+        if self.task_detail_overlay_insert {
+            match key.code {
+                KeyCode::Esc => self.task_detail_overlay_insert = false,
+                _ => { self.task_labels_edit.input(tui_textarea::Input::from(key)); }
+            }
+        } else {
+            let mut pending = self.normal_pending.take();
+            let action = apply_vim_normal(&mut self.task_labels_edit, key, &mut pending);
+            self.normal_pending = pending;
+            match action {
+                VimAction::EnterInsert => self.task_detail_overlay_insert = true,
+                VimAction::Cancel => {
+                    self.task_detail_overlay = TaskDetailOverlay::None;
+                    self.task_detail_overlay_insert = false;
+                }
+                VimAction::Stay => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn save_task_labels_overlay(&mut self) -> Result<()> {
+        let Some(idx) = self.current_task else { return Ok(()) };
+        let raw = self.task_labels_edit.lines().join("");
+        let labels: Vec<String> = raw
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if let Some(task) = self.tasks.get_mut(idx) {
+            task.labels = labels;
+            task.updated_at = tasks::now();
+        }
+        let _ = tasks::save(&self.tasks);
+        self.task_detail_overlay = TaskDetailOverlay::None;
+        self.task_detail_overlay_insert = false;
+        Ok(())
+    }
+
+    async fn handle_task_annotation_overlay(&mut self, key: KeyEvent) -> Result<()> {
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('s') {
+            return self.submit_task_annotation();
+        }
+        if self.task_detail_overlay_insert {
+            match key.code {
+                KeyCode::Esc => self.task_detail_overlay_insert = false,
+                _ => { self.task_annotation_input.input(tui_textarea::Input::from(key)); }
+            }
+        } else {
+            let mut pending = self.normal_pending.take();
+            let action = apply_vim_normal(&mut self.task_annotation_input, key, &mut pending);
+            self.normal_pending = pending;
+            match action {
+                VimAction::EnterInsert => self.task_detail_overlay_insert = true,
+                VimAction::Cancel => {
+                    self.task_detail_overlay = TaskDetailOverlay::None;
+                    self.task_detail_overlay_insert = false;
+                    self.task_annotation_input = TextArea::default();
+                }
+                VimAction::Stay => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn submit_task_annotation(&mut self) -> Result<()> {
+        let Some(idx) = self.current_task else { return Ok(()) };
+        let text = self.task_annotation_input.lines().join("\n").trim().to_string();
+        if text.is_empty() {
+            self.error = Some("Annotation cannot be empty".into());
+            return Ok(());
+        }
+        if let Some(task) = self.tasks.get_mut(idx) {
+            task.annotations.push(Annotation { text, created_at: tasks::now() });
+            task.updated_at = tasks::now();
+        }
+        let _ = tasks::save(&self.tasks);
+        self.task_detail_overlay = TaskDetailOverlay::None;
+        self.task_detail_overlay_insert = false;
+        self.task_annotation_input = TextArea::default();
+        Ok(())
+    }
+
+    async fn handle_task_status_overlay(&mut self, key: KeyEvent) -> Result<()> {
+        let options = TaskStatus::all();
+        match key.code {
+            KeyCode::Char('q') | KeyCode::Backspace | KeyCode::Esc => {
+                self.task_detail_overlay = TaskDetailOverlay::None;
+            }
+            KeyCode::Char('j') | KeyCode::Down => {
+                let i = self.task_status_modal_state.selected().unwrap_or(0);
+                self.task_status_modal_state.select(Some((i + 1).min(options.len() - 1)));
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                let i = self.task_status_modal_state.selected().unwrap_or(0);
+                self.task_status_modal_state.select(Some(i.saturating_sub(1)));
+            }
+            KeyCode::Enter => {
+                if let (Some(idx), Some(sel)) = (self.current_task, self.task_status_modal_state.selected()) {
+                    if let Some(status) = options.get(sel).cloned() {
+                        if let Some(task) = self.tasks.get_mut(idx) {
+                            task.status = status;
+                            task.updated_at = tasks::now();
+                            task.completed_at = if task.status.is_terminal() { Some(tasks::now()) } else { None };
+                        }
+                        let _ = tasks::save(&self.tasks);
+                    }
+                }
+                self.task_detail_overlay = TaskDetailOverlay::None;
             }
             _ => {}
         }
@@ -1612,10 +2386,9 @@ impl App {
                 if !self.search_query.is_empty() {
                     self.search_query.clear();
                     self.issue_list_state.select(Some(0));
-                } else if self.repos.len() > 1 {
-                    self.screen = Screen::RepoSelect;
                 } else {
-                    self.should_quit = true;
+                    self.screen = Screen::Work;
+                    self.home_tab = HomeTab::Repos;
                 }
             }
             KeyCode::Char('/') => {
@@ -1697,7 +2470,7 @@ impl App {
                 if let Some(issue) = self.selected_issue_in_list() {
                     self.detail_history = vec![];
                     self.load_issue_detail(issue).await?;
-                    self.screen = Screen::IssueDetail;
+                    self.screen = self.detail_screen_for_current();
                 }
             }
             KeyCode::Char('r') => self.start_refresh_task(),
@@ -1922,6 +2695,18 @@ impl App {
 
     // ── Issue detail with cursor + overlays ───────────────────────────────────
 
+    /// Which detail screen the currently-loaded issue belongs to. Single
+    /// source of truth for navigation — a `DetailSnapshot` or freshly loaded
+    /// issue can be either an issue or a PR, so every transition into the
+    /// detail view must re-derive this rather than assuming one or the other.
+    fn detail_screen_for_current(&self) -> Screen {
+        if self.current_issue.as_ref().map(Issue::is_pr).unwrap_or(false) {
+            Screen::PrDetail
+        } else {
+            Screen::IssueDetail
+        }
+    }
+
     async fn handle_issue_detail(&mut self, key: KeyEvent) -> Result<()> {
         // Route modal first (close-with-comment modal is shared with the list view).
         if self.issue_list_modal != IssueListModal::None {
@@ -1931,7 +2716,28 @@ impl App {
         if self.detail_overlay != DetailOverlay::None {
             return self.handle_detail_overlay(key).await;
         }
+        self.handle_detail_common_key(key).await
+    }
 
+    async fn handle_pr_detail(&mut self, key: KeyEvent) -> Result<()> {
+        // Route modal first (close-with-comment modal is shared with the list view).
+        if self.issue_list_modal != IssueListModal::None {
+            return self.handle_issue_list_modal(key).await;
+        }
+        // Route to inline overlay handler if one is active.
+        if self.detail_overlay != DetailOverlay::None {
+            return self.handle_detail_overlay(key).await;
+        }
+        // View PR diff — unconditional here since this screen is PR-only.
+        if key.code == KeyCode::Char('v') {
+            return self.open_pr_diff_view().await;
+        }
+        self.handle_detail_common_key(key).await
+    }
+
+    /// Key handling shared by `Screen::IssueDetail` and `Screen::PrDetail` —
+    /// everything except the PR-only `v` (view diff) key.
+    async fn handle_detail_common_key(&mut self, key: KeyEvent) -> Result<()> {
         match key.code {
             // Back to list (or parent issue if we navigated into a sub-issue)
             KeyCode::Char('q') | KeyCode::Backspace | KeyCode::Char('h') => {
@@ -1950,6 +2756,7 @@ impl App {
                     self.detail_scroll = snap.detail_scroll;
                     self.detail_cursor = snap.detail_cursor;
                     self.detail_layout = snap.detail_layout;
+                    self.screen = self.detail_screen_for_current();
                 } else {
                     self.screen = Screen::IssueList;
                 }
@@ -2018,6 +2825,7 @@ impl App {
                                 });
                             }
                             self.load_issue_detail(issue).await?;
+                            self.screen = self.detail_screen_for_current();
                         }
                     }
                 } else {
@@ -2051,12 +2859,6 @@ impl App {
             KeyCode::Char('a') => {
                 if let Some(issue) = self.current_issue.clone() {
                     self.open_assignee_modal(issue.number, &issue.assignees).await?;
-                }
-            }
-            // View PR diff
-            KeyCode::Char('v') => {
-                if self.current_issue.as_ref().map(|i| i.is_pr()).unwrap_or(false) {
-                    self.open_pr_diff_view().await?;
                 }
             }
             _ => {}
@@ -2431,8 +3233,8 @@ impl App {
                 self.detail_overlay = DetailOverlay::None;
                 self.detail_overlay_insert = false;
                 self.comment_input = TextArea::default();
-                // Move cursor to the new comment
-                self.detail_cursor = self.detail_layout.total_lines.saturating_sub(2);
+                // Move cursor to the new comment (skip the trailing bottom padding)
+                self.detail_cursor = self.detail_layout.total_lines.saturating_sub(DETAIL_BOTTOM_PADDING + 2);
                 self.scroll_to_cursor();
             }
             Err(e) => self.error = Some(e.to_string()),
@@ -2608,7 +3410,7 @@ impl App {
         self.input_mode = InputMode::Normal;
         // Navigate directly to the detail view so project fields are visible.
         self.load_issue_detail(issue).await?;
-        self.screen = Screen::IssueDetail;
+        self.screen = self.detail_screen_for_current();
         Ok(())
     }
 
@@ -2653,7 +3455,7 @@ impl App {
             match action {
                 VimAction::EnterInsert => self.input_mode = InputMode::Insert,
                 VimAction::Cancel => {
-                    self.screen = Screen::IssueDetail;
+                    self.screen = self.detail_screen_for_current();
                     self.input_mode = InputMode::Normal;
                 }
                 VimAction::Stay => {}
@@ -2683,7 +3485,7 @@ impl App {
                 self.current_issue = Some(updated);
                 self.status = Some("Issue updated".into());
                 self.input_mode = InputMode::Normal;
-                self.screen = Screen::IssueDetail;
+                self.screen = self.detail_screen_for_current();
             }
             Err(e) => self.error = Some(e.to_string()),
         }
@@ -2699,7 +3501,7 @@ impl App {
         } else {
             match key.code {
                 KeyCode::Char('q') | KeyCode::Backspace => {
-                    self.screen = Screen::IssueDetail;
+                    self.screen = self.detail_screen_for_current();
                     self.input_mode = InputMode::Normal;
                 }
                 KeyCode::Char('i') => self.input_mode = InputMode::Insert,
@@ -2750,11 +3552,8 @@ impl App {
     async fn handle_discussion_list(&mut self, key: KeyEvent) -> Result<()> {
         match key.code {
             KeyCode::Char('q') | KeyCode::Backspace => {
-                if self.repos.len() > 1 {
-                    self.screen = Screen::RepoSelect;
-                } else {
-                    self.should_quit = true;
-                }
+                self.screen = Screen::Work;
+                self.home_tab = HomeTab::Repos;
             }
             KeyCode::Tab => {
                 if self.pull_requests.is_empty() && !self.pr_loading {
@@ -2843,11 +3642,8 @@ impl App {
     async fn handle_pr_list(&mut self, key: KeyEvent) -> Result<()> {
         match key.code {
             KeyCode::Char('q') | KeyCode::Backspace => {
-                if self.repos.len() > 1 {
-                    self.screen = Screen::RepoSelect;
-                } else {
-                    self.should_quit = true;
-                }
+                self.screen = Screen::Work;
+                self.home_tab = HomeTab::Repos;
             }
             KeyCode::Tab => self.issue_list_tab = IssueListTab::Issues,
             KeyCode::Char('j') | KeyCode::Down => {
@@ -2876,7 +3672,7 @@ impl App {
                 if let Some(pr) = self.displayed_prs().get(i).map(|i| (*i).clone()) {
                     self.detail_history = vec![];
                     self.load_issue_detail(pr).await?;
-                    self.screen = Screen::IssueDetail;
+                    self.screen = self.detail_screen_for_current();
                 }
             }
             KeyCode::Char('r') => self.start_pr_load(),
@@ -3188,6 +3984,9 @@ impl App {
                 }
             }
         }
+        for _ in 0..DETAIL_BOTTOM_PADDING {
+            rows.push(PrDiffRow::CommentBlank);
+        }
         rows
     }
 
@@ -3439,7 +4238,7 @@ impl App {
 
         match key.code {
             KeyCode::Char('q') | KeyCode::Backspace => {
-                self.screen = Screen::IssueDetail;
+                self.screen = self.detail_screen_for_current();
             }
             KeyCode::Tab => {
                 self.pr_diff_files_focused = !self.pr_diff_files_focused;
@@ -3595,7 +4394,7 @@ impl App {
                 self.timeline.push(TimelineEvent::from_comment(comment));
                 self.detail_layout = self.compute_layout();
                 self.status = Some("Comment added".into());
-                self.screen = Screen::IssueDetail;
+                self.screen = self.detail_screen_for_current();
                 self.input_mode = InputMode::Normal;
             }
             Err(e) => self.error = Some(e.to_string()),
@@ -3722,6 +4521,69 @@ fn prev_issue_row(rows: &[GroupedListRow], from: usize) -> usize {
     from
 }
 
+fn is_selectable_work_row(row: &WorkListRow) -> bool {
+    matches!(row, WorkListRow::AssignedIssue(_) | WorkListRow::Task(_) | WorkListRow::CompletedTask(_))
+}
+
+fn first_work_row(rows: &[WorkListRow]) -> Option<usize> {
+    rows.iter().position(is_selectable_work_row)
+}
+
+fn next_work_row(rows: &[WorkListRow], from: usize) -> usize {
+    for i in (from + 1)..rows.len() {
+        if is_selectable_work_row(&rows[i]) {
+            return i;
+        }
+    }
+    from
+}
+
+fn prev_work_row(rows: &[WorkListRow], from: usize) -> usize {
+    for i in (0..from).rev() {
+        if is_selectable_work_row(&rows[i]) {
+            return i;
+        }
+    }
+    from
+}
+
+/// Finds a selectable row at or near `from` — used to keep the cursor sane
+/// after a row disappears (e.g. a task is deleted) and `from` may now be out
+/// of range or land on a header.
+fn nearest_work_row(rows: &[WorkListRow], from: usize) -> Option<usize> {
+    if from < rows.len() && is_selectable_work_row(&rows[from]) {
+        return Some(from);
+    }
+    let fwd = next_work_row(rows, from);
+    if fwd != from {
+        return Some(fwd);
+    }
+    let bwd = prev_work_row(rows, from.min(rows.len()));
+    if bwd != from {
+        return Some(bwd);
+    }
+    first_work_row(rows)
+}
+
+pub fn build_task_detail_rows(task: &Task) -> Vec<TaskDetailRow> {
+    let mut rows = vec![TaskDetailRow::Title, TaskDetailRow::Status, TaskDetailRow::Labels, TaskDetailRow::AnnotationsHeader];
+    for i in 0..task.annotations.len() {
+        rows.push(TaskDetailRow::Annotation(i));
+    }
+    rows
+}
+
+fn today_date_string() -> String {
+    chrono::Utc::now().format("%Y-%m-%d").to_string()
+}
+
+/// `base` minus `days_ago` days, both as `YYYY-MM-DD` strings.
+fn date_offset_string(base: &str, days_ago: i64) -> String {
+    use chrono::NaiveDate;
+    let d = NaiveDate::parse_from_str(base, "%Y-%m-%d").unwrap_or_else(|_| chrono::Utc::now().date_naive());
+    (d - chrono::Duration::days(days_ago)).format("%Y-%m-%d").to_string()
+}
+
 // ── Vim normal-mode engine ────────────────────────────────────────────────────
 
 #[derive(PartialEq)]
@@ -3809,4 +4671,40 @@ fn apply_vim_normal(
         _ => {}
     }
     VimAction::Stay
+}
+
+#[cfg(test)]
+mod word_wrap_tests {
+    use super::word_wrap;
+
+    #[test]
+    fn normal_text_wraps_on_word_boundaries() {
+        let text = "the quick brown fox jumps over the lazy dog";
+        let wrapped = word_wrap(text, 20);
+        assert_eq!(wrapped, vec!["the quick brown fox", "jumps over the lazy", "dog"]);
+        for l in &wrapped {
+            assert!(l.len() <= 20);
+        }
+    }
+
+    #[test]
+    fn preserves_indentation_and_blank_lines() {
+        let text = "  indented line that is long enough to wrap around\n\nnext paragraph";
+        let wrapped = word_wrap(text, 20);
+        assert!(wrapped.iter().all(|l| l.len() <= 20));
+        assert!(wrapped.contains(&String::new()));
+    }
+
+    #[test]
+    fn hard_breaks_unbreakable_long_word() {
+        let long = "a".repeat(50);
+        let wrapped = word_wrap(&long, 20);
+        assert_eq!(wrapped.iter().map(|l| l.len()).collect::<Vec<_>>(), vec![20, 20, 10]);
+        assert_eq!(wrapped.concat(), long);
+    }
+
+    #[test]
+    fn empty_text_yields_one_empty_line() {
+        assert_eq!(word_wrap("", 78), vec![String::new()]);
+    }
 }

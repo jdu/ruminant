@@ -29,14 +29,29 @@ src/
     client.rs        — All GitHub API calls (REST + GraphQL)
     types.rs         — Issue, User, Label, Comment, TimelineEvent, ProjectField, …
   ui/
-    mod.rs           — All ratatui rendering
+    mod.rs           — `render()` dispatcher (Screen → screen module), module declarations
+    common.rs        — shared chrome/styling helpers (layout, title/status bars, popups, labels)
+    repo_select.rs   — Screen::RepoSelect
+    issue_list.rs    — Screen::IssueList (flat/tree/grouped issues, Discussion + PR tabs)
+    detail_common.rs — shared by issue_detail.rs + pr_detail.rs: build_issue_document,
+                        inline overlay renderers. Must stay in sync with
+                        App::compute_layout (see note in app.rs). Not screen-specific —
+                        PR-only sections are simply absent when current_issue isn't a PR
+    issue_detail.rs  — Screen::IssueDetail (plain issues): render_issue_detail only
+    pr_detail.rs     — Screen::PrDetail (PRs): render_pr_detail only, adds the `v`
+                        (view diff) status-bar hint
+    thread_view.rs   — Screen::ThreadView (Discussion tab thread reader/reply)
+    pr_diff.rs       — Screen::PrDiffView (PR diff + review comment overlays)
+    forms.rs         — TemplateSelect / CreateIssue / EditIssue / AddComment screens
+    modals.rs        — CloseWithComment / FilterMode / AssigneeEdit (shared by list + detail)
+    help.rs          — help overlay content per screen
 ```
 
 ## Key enums (all in `src/app.rs`)
 
 ```rust
 pub enum Screen {
-    RepoSelect, IssueList, IssueDetail,
+    RepoSelect, IssueList, IssueDetail, PrDetail,
     TemplateSelect, CreateIssue, EditIssue, AddComment,
     ThreadView,   // inline thread reader/reply for Discussion tab
 }
@@ -187,10 +202,15 @@ handle_key
        └─ handle_discussion_list   (if issue_list_tab == Discussion)
        └─ handle_issue_list_modal  (if issue_list_modal != None)
   └─ handle_issue_detail     (Screen::IssueDetail)
+  └─ handle_pr_detail        (Screen::PrDetail)
+       Both route modal/overlay first, identically, then delegate everything
+       else to the shared `handle_detail_common_key` (PrDetail additionally
+       handles `v` view-diff before delegating):
        └─ handle_issue_list_modal  (if issue_list_modal != None)
        └─ handle_detail_overlay    (if detail_overlay != None)
             └─ handle_title_overlay / handle_body_overlay /
                handle_field_overlay / handle_comment_overlay
+       └─ handle_detail_common_key (back/cursor/drill-into-sub-issue/etc.)
   └─ handle_template_select
   └─ handle_create_issue
   └─ handle_edit_issue
@@ -234,6 +254,8 @@ handle_key
 | `r` | Refresh |
 | `Backspace/h/q` | Back to list, or back to parent issue if navigated from a sub-issue |
 
+All of the above are shared between `Screen::IssueDetail` and `Screen::PrDetail` via `App::handle_detail_common_key`. `Screen::PrDetail` additionally binds `v` to open the PR diff view (`Screen::PrDiffView`) — see `App::handle_pr_detail`.
+
 ## Key bindings — thread view (Discussion tab)
 
 | Key | Action |
@@ -261,7 +283,7 @@ Fast path: issues whose `sub_issues_summary.total > 0` are probed first. If none
 
 Root nodes: open issues not present in any children set. Children: all states (open + closed).
 
-`build_tree_rows` → DFS via `add_tree_subtree` free function → `Vec<TreeRow>`. The `parent_continues` vec drives the ASCII prefix rendering in `tree_list_item` in `ui/mod.rs`.
+`build_tree_rows` → DFS via `add_tree_subtree` free function → `Vec<TreeRow>`. The `parent_continues` vec drives the ASCII prefix rendering in `tree_list_item` in `ui/issue_list.rs`.
 
 After `apply_refresh_update` (issues re-fetched), `issue_children` is cleared and `tree_loaded` reset so the tree rebuilds on next view.
 
@@ -273,15 +295,15 @@ Displayed between the Description section and the Activity feed. Loaded automati
 
 `build_sub_issue_rows` → DFS via `add_sub_issue_subtree` free function → `Vec<SubIssueRow>`.
 
-**Navigation into sub-issues**: pressing `Enter`/`i`/`l` when the cursor is on a `DocSection::SubIssue(idx)` line:
+**Navigation into sub-issues**: pressing `Enter`/`i`/`l` when the cursor is on a `DocSection::SubIssue(idx)` line (in `handle_detail_common_key`, shared by both detail screens):
 1. Pushes a `DetailSnapshot` onto `detail_history` (saves full current state including scroll, cursor, timeline, sub-issues)
-2. Calls `load_issue_detail(sub_issue)` to load the selected sub-issue as the current detail view
+2. Calls `load_issue_detail(sub_issue)` to load the selected sub-issue as the current detail view, then sets `self.screen = self.detail_screen_for_current()` — a sub-issue can be a plain issue or a PR regardless of what the parent was, so the screen type is re-derived from the loaded issue, not assumed.
 
-**Back navigation**: `Backspace`/`h`/`q` in `handle_issue_detail` pops `detail_history` if non-empty and restores the saved state, rather than returning to `Screen::IssueList`. Pressing back from the root issue (empty history) returns to the list as normal.
+**Back navigation**: `Backspace`/`h`/`q` in `handle_detail_common_key` pops `detail_history` if non-empty, restores the saved state, and re-derives the screen via `detail_screen_for_current()` (same reasoning — the popped snapshot may be a different type than the screen you're leaving). With an empty history it returns to `Screen::IssueList` instead.
 
 `detail_history` is cleared when opening an issue fresh from the issue list (`handle_issue_list` Enter handler).
 
-**Line count sync**: `compute_layout` (in `app.rs`) and `build_issue_document` (in `ui/mod.rs`) must produce identical line counts for the sub-issues section. Both call `build_sub_issue_rows()` and iterate over the result identically.
+**Line count sync**: `compute_layout` (in `app.rs`) and `build_issue_document` (in `ui/detail_common.rs`) must produce identical line counts for the sub-issues section. Both call `build_sub_issue_rows()` and iterate over the result identically.
 
 ## Discussion tab
 
@@ -295,13 +317,21 @@ Pressing `Enter` on a discussion item opens `Screen::ThreadView` with `current_i
 
 Shows issue description + all comments in a scrollable pane, plus a fixed 6-line reply box at the bottom. Layout: title bar (1 line) + thread pane (scrollable) + reply box (6 lines) + status bar (1 line). `thread_view_height = terminal_height - 10`.
 
-`compute_thread_line_count` and `build_thread_lines` (in `ui/mod.rs`) must stay in sync for scroll clamping to work correctly.
+`compute_thread_line_count` (in `app.rs`) and `build_thread_lines` (in `ui/thread_view.rs`) must stay in sync for scroll clamping to work correctly.
 
 ## Word-wrap
 
-`pub const BODY_WRAP_WIDTH: usize = 78` and `pub fn word_wrap(text: &str, max_width: usize) -> Vec<String>` are defined in `app.rs` and imported into `ui/mod.rs`.
+`pub const BODY_WRAP_WIDTH: usize = 78` and `pub fn word_wrap(text: &str, max_width: usize) -> Vec<String>` are defined in `app.rs` and imported wherever body text is wrapped (`ui/detail_common.rs`, `ui/thread_view.rs`). `pub fn wrap_width(view_width: u16, indent: usize) -> usize` derives the actual wrap width from the real terminal width (capped at `BODY_WRAP_WIDTH`) so wrapped text never exceeds what the viewport can show — see `App::detail_view_width`.
 
-**Critical invariant**: `compute_layout` (cursor/line tracking) and `build_issue_document` (rendering) must call `word_wrap` with identical arguments and iterate identically, or cursor navigation will be misaligned. The same applies to `compute_thread_line_count` vs `build_thread_lines`.
+`word_wrap` hard-breaks a single "word" that's wider than `max_width` on its own (e.g. a long file path with no spaces), since ratatui's `Paragraph` would otherwise silently split it for us at render time, producing more visual rows than `compute_layout` counted.
+
+List-style metadata lines (assignees, labels, the PR `Reviews:`/`Checks:` summaries) use `pub fn pack_metadata_items(prefix_width: usize, item_widths: &[usize], max_width: usize) -> Vec<Vec<usize>>` (also in `app.rs`) instead of `word_wrap` — it greedily packs item indices onto lines, and `compute_layout`/the renderer both call it with the same inputs so they can't disagree on how many lines a long list needs. `review_summary_item_texts`/`check_summary_item_texts` (`app.rs`) produce the exact per-item display text shared by both sides — a PR with many reviewers or many failing checks was the most common real-world trigger for the "can't scroll to the bottom" bug (more common than an extreme title), since those lines render once per reviewer/check but were never wrapped before.
+
+**Critical invariant**: `compute_layout` (cursor/line tracking) and `build_issue_document` (rendering) must call `word_wrap`/`pack_metadata_items` with identical arguments and iterate identically, or cursor navigation will be misaligned. The same applies to `compute_thread_line_count` vs `build_thread_lines`.
+
+Cross-referenced/connected timeline event quoted titles are wrapped the same way (`word_wrap` at indent 3) — these can be as long as the current issue/PR's own title and were a real gap until fixed.
+
+**Known residual gap + safety margin**: the issue/PR title line, the Metadata line (`@login  ·  opened ...  ·  updated ...  ·  state`), and a couple of other single-line fields (sub-issue titles, project field values) are *not* wrapped — doing so would require `DocLayout` to track a line range instead of a single line index for those cursor-addressable sections (Title), or isn't worth the complexity for a fixed-template line (Metadata). The Metadata line in particular overflows at any sufficiently narrow width *regardless of username length* (it's a fixed-format line, not just an edge case for unusually long values) — it's the most reliably-reproducible case of this residual gap. `pub const DETAIL_BOTTOM_PADDING: u16` (in `app.rs`) appends that many blank lines to the end of the document (and to `compute_layout`'s count) specifically to absorb this: it doesn't fix the desync, but it gives scrolling enough extra headroom that the true last line of content can still be reached. Sized against GitHub's actual title/label length limits, not arbitrarily — see the `probe_*` tests in `ui/detail_common.rs`'s `layout_sync_tests`, which use `assert_scrolls_to_true_bottom` (simulates pressing `G` with a real fixed-height viewport — *not* `assert_no_clipping`, which renders into a buffer exactly `total_lines` tall and so can never validate that padding helps, by construction).
 
 ## GitHub API methods (`src/github/client.rs`)
 
@@ -323,7 +353,7 @@ Shows issue description + all comments in a scrollable pane, plus a fixed 6-line
 | `update_project_field` | GraphQL mutation |
 | `get_current_user` | `GET /user` |
 
-## Rendering (`src/ui/mod.rs`)
+## Rendering (`src/ui/`)
 
 Top-level: `render` dispatches to screen-specific functions.
 

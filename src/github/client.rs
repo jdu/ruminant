@@ -101,7 +101,11 @@ impl GitHubClient {
                 .or_else(|| ev["user"]["login"].as_str())
                 .unwrap_or("ghost")
                 .to_string();
-            let created_at = ev["created_at"].as_str().unwrap_or("").to_string();
+            let created_at = ev["created_at"]
+                .as_str()
+                .or_else(|| ev["submitted_at"].as_str())
+                .unwrap_or("")
+                .to_string();
 
             let kind = match event_type {
                 "commented" => {
@@ -143,6 +147,19 @@ impl GitHubClient {
                 "unlabeled" => {
                     let name = ev["label"]["name"].as_str().unwrap_or("").to_string();
                     TimelineEventKind::Unlabeled { name }
+                }
+                "reviewed" => {
+                    let state = ev["state"].as_str().unwrap_or("COMMENTED").to_string();
+                    let body = ev["body"].as_str().unwrap_or("").to_string();
+                    TimelineEventKind::Reviewed { state, body }
+                }
+                "review_requested" => {
+                    let reviewer = ev["requested_reviewer"]["login"]
+                        .as_str()
+                        .or_else(|| ev["requested_team"]["name"].as_str())
+                        .unwrap_or("unknown")
+                        .to_string();
+                    TimelineEventKind::ReviewRequested { reviewer }
                 }
                 _ => continue,
             };

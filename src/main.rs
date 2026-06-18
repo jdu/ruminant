@@ -2,6 +2,7 @@ mod app;
 mod cache;
 mod config;
 mod github;
+mod tasks;
 mod ui;
 
 use std::panic;
@@ -43,13 +44,11 @@ async fn main() -> Result<()> {
 
     let mut terminal = ratatui::init();
 
-    if app.screen == Screen::IssueList {
-        app.load_from_cache();
-    }
     // Fetch current user in the background so "Assigned to me" filter works.
     if let Ok(login) = app.github.get_current_user().await {
         app.current_user = Some(login);
     }
+    app.refresh_work_data();
 
     let result = run_app(&mut terminal, &mut app).await;
     ratatui::restore();
@@ -69,6 +68,19 @@ async fn run_app<B: Backend>(terminal: &mut Terminal<B>, app: &mut App) -> Resul
         // Thread view: total - title(1) - status(1) - reply_box(6) - borders(2)
         app.thread_view_height = term_height.saturating_sub(10);
         app.pr_diff_view_height = term_height.saturating_sub(4);
+
+        // Keep the detail document's wrap width in sync with the actual
+        // terminal width (matches `inner_width` in render_issue_detail).
+        // total_lines depends on this, so the layout must be recomputed
+        // whenever it changes or scroll bounds drift out of sync with what's
+        // actually rendered.
+        let new_detail_view_width = terminal.size()?.width.saturating_sub(2);
+        if new_detail_view_width != app.detail_view_width {
+            app.detail_view_width = new_detail_view_width;
+            if matches!(app.screen, Screen::IssueDetail | Screen::PrDetail) {
+                app.detail_layout = app.compute_layout();
+            }
+        }
 
         // Drain any tree-load results (non-blocking).
         if let Some(mut rx) = app.tree_rx.take() {

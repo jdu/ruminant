@@ -129,6 +129,10 @@ pub enum TimelineEventKind {
     Unassigned { from: String },
     Labeled { name: String, color: String },
     Unlabeled { name: String },
+    /// A PR review submission (approved / changes-requested / commented).
+    Reviewed { state: String, body: String },
+    /// A review was requested from a user or team.
+    ReviewRequested { reviewer: String },
 }
 
 #[derive(Debug, Clone)]
