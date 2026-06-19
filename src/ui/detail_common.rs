@@ -734,12 +734,13 @@ mod layout_sync_tests {
     /// Simulates pressing `G` (jump to bottom) with a viewport shorter than the
     /// document and checks that the true last *content* line (the one right
     /// before the bottom padding) ends up visible. Unlike `assert_no_clipping`,
-    /// this models real usage: a fixed-height viewport scrolled to
-    /// `total_lines - viewport_height`, exactly what `App::scroll_to_cursor`
-    /// computes for `detail_cursor == total_lines - 1`. This is what
-    /// `DETAIL_BOTTOM_PADDING` is for — it can't eliminate a desync between
-    /// `compute_layout` and the renderer, but it gives scrolling enough extra
-    /// room to still reach the true bottom despite one.
+    /// this models real usage: a fixed-height viewport scrolled exactly the
+    /// way `App::jump_detail_cursor_to_bottom` computes it — `content_end`
+    /// plus as much of `DETAIL_BOTTOM_PADDING` as fits as slack (capped at
+    /// `viewport_height - 1`, so the zero-desync case never scrolls `content_end`
+    /// itself out of view). That slack is what lets scrolling still reach the
+    /// true bottom despite a desync between `compute_layout` and the renderer
+    /// (e.g. an unwrapped title/metadata line overflowing its assumed row count).
     fn assert_scrolls_to_true_bottom(app: &mut App, width: u16, viewport_height: u16) {
         let inner_width = width.saturating_sub(2);
         app.detail_view_width = inner_width;
@@ -747,11 +748,12 @@ mod layout_sync_tests {
         let mut lines = build_issue_document(app, inner_width, 0);
         assert_eq!(layout.total_lines as usize, lines.len(), "compute_layout vs build_issue_document logical line count mismatch at width {width}");
 
-        let content_end = lines.len().saturating_sub(DETAIL_BOTTOM_PADDING as usize + 1);
+        let content_end = layout.content_end as usize;
         let marker = "UNIQUE_TAIL_MARKER_XYZ";
         lines[content_end] = ratatui::text::Line::from(marker);
 
-        let max_scroll = layout.total_lines.saturating_sub(viewport_height);
+        let slack = DETAIL_BOTTOM_PADDING.min(viewport_height.saturating_sub(1));
+        let scroll = (layout.content_end + slack).saturating_sub(viewport_height.saturating_sub(1));
 
         use ratatui::{backend::TestBackend, Terminal};
         let backend = TestBackend::new(width, viewport_height.max(1));
@@ -761,7 +763,7 @@ mod layout_sync_tests {
                 let area = f.area();
                 let para = ratatui::widgets::Paragraph::new(ratatui::text::Text::from(lines.clone()))
                     .wrap(ratatui::widgets::Wrap { trim: false })
-                    .scroll((max_scroll, 0));
+                    .scroll((scroll, 0));
                 f.render_widget(para, area);
             })
             .unwrap();
@@ -770,7 +772,7 @@ mod layout_sync_tests {
         if !rendered.contains(marker) {
             // Diagnostic: render into a tall backend at scroll=0 to find the
             // marker's true visual row, vs. where total_lines assumed it'd be.
-            let tall_backend = TestBackend::new(width, 200);
+            let tall_backend = TestBackend::new(width, 400);
             let mut tall_terminal = Terminal::new(tall_backend).unwrap();
             tall_terminal
                 .draw(|f| {
@@ -782,18 +784,18 @@ mod layout_sync_tests {
                 })
                 .unwrap();
             let tall_buf = tall_terminal.backend().buffer().clone();
-            for row in 0..200u16 {
+            for row in 0..400u16 {
                 let row_text: String = (0..width)
                     .map(|col| tall_buf.cell((col, row)).map(|c| c.symbol()).unwrap_or(" "))
                     .collect();
                 if row_text.contains(marker) {
-                    eprintln!("marker actually lands at visual row {row} (content_end logical index {content_end}, total_lines {}, max_scroll {max_scroll}, viewport {viewport_height})", layout.total_lines);
+                    eprintln!("marker actually lands at visual row {row} (content_end logical index {content_end}, total_lines {}, scroll {scroll}, viewport {viewport_height})", layout.total_lines);
                 }
             }
         }
         assert!(
             rendered.contains(marker),
-            "scrolling to the bottom (scroll={max_scroll}, viewport={viewport_height}) at width {width} didn't bring the true last content line into view"
+            "scrolling to the bottom (scroll={scroll}, viewport={viewport_height}) at width {width} didn't bring the true last content line into view"
         );
     }
 

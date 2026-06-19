@@ -717,6 +717,11 @@ pub struct DocLayout {
     pub body_start: u16,
     pub body_end: u16,
     pub sub_issue_lines: Vec<u16>,
+    /// Index of the last line of real content, *before* `DETAIL_BOTTOM_PADDING`
+    /// is appended. `total_lines - 1` is the last line of the document
+    /// including that padding — `content_end` is what "scroll to the bottom"
+    /// should actually target; see `App::jump_detail_cursor_to_bottom`.
+    pub content_end: u16,
     pub total_lines: u16,
 }
 
@@ -1782,6 +1787,7 @@ impl App {
             }
         }
 
+        let content_end = lnum.saturating_sub(1);
         lnum += DETAIL_BOTTOM_PADDING;
 
         DocLayout {
@@ -1790,6 +1796,7 @@ impl App {
             body_start,
             body_end,
             sub_issue_lines,
+            content_end,
             total_lines: lnum,
         }
     }
@@ -1802,6 +1809,23 @@ impl App {
         } else if cursor >= self.detail_scroll + height {
             self.detail_scroll = cursor - height + 1;
         }
+    }
+
+    /// Moves the detail cursor to the true last line of *content* (not the
+    /// trailing `DETAIL_BOTTOM_PADDING` blank lines) and scrolls there with
+    /// some of that padding folded into the scroll offset as slack — enough
+    /// to still reveal the true bottom if an unwrapped line (title/metadata)
+    /// desyncs the renderer from `compute_layout` by a few rows, without
+    /// scrolling so far past it that the viewport ends up showing nothing
+    /// but blank padding, which is what naively jumping to `total_lines - 1`
+    /// did. The slack is capped at `height - 1` so the zero-desync case
+    /// (the common one) never pushes `content_end` above the viewport.
+    fn jump_detail_cursor_to_bottom(&mut self) {
+        let content_end = self.detail_layout.content_end;
+        let height = self.detail_view_height.max(1);
+        let slack = DETAIL_BOTTOM_PADDING.min(height.saturating_sub(1));
+        self.detail_cursor = content_end;
+        self.detail_scroll = (content_end + slack).saturating_sub(height.saturating_sub(1));
     }
 
     // ── Issue loading ─────────────────────────────────────────────────────────
@@ -3159,8 +3183,7 @@ impl App {
                 self.detail_scroll = 0;
             }
             KeyCode::Char('G') => {
-                self.detail_cursor = self.detail_layout.total_lines.saturating_sub(1);
-                self.scroll_to_cursor();
+                self.jump_detail_cursor_to_bottom();
             }
             // Edit / open overlay at cursor position
             KeyCode::Char('i') | KeyCode::Char('l') | KeyCode::Enter => {
@@ -3595,8 +3618,9 @@ impl App {
                 self.detail_overlay = DetailOverlay::None;
                 self.detail_overlay_insert = false;
                 self.comment_input = TextArea::default();
-                // Move cursor to the new comment (skip the trailing bottom padding)
-                self.detail_cursor = self.detail_layout.total_lines.saturating_sub(DETAIL_BOTTOM_PADDING + 2);
+                // Move cursor to the new comment (content_end is the trailing
+                // blank line after it; back up one more to land on its body).
+                self.detail_cursor = self.detail_layout.content_end.saturating_sub(1);
                 self.scroll_to_cursor();
             }
             Err(e) => self.error = Some(e.to_string()),
