@@ -170,6 +170,30 @@ pub fn pack_metadata_items(prefix_width: usize, item_widths: &[usize], max_width
 /// of content into view instead of getting stuck just short of it.
 pub const DETAIL_BOTTOM_PADDING: u16 = 32;
 
+/// Vim's `scrolloff`: how many lines of margin to try to keep visible above
+/// and below the cursor. Without this, scrolling only kicks in once the
+/// cursor reaches the very top/bottom row of the viewport; with it, the
+/// view starts scrolling `SCROLL_MARGIN` lines early so the cursor never
+/// sits flush against an edge. Shared by the issue/PR detail views
+/// (`App::scroll_to_cursor`) and the PR diff view (`App::scroll_to_pr_diff_cursor`).
+pub const SCROLL_MARGIN: u16 = 10;
+
+/// Adjusts `scroll` so `cursor` stays at least `SCROLL_MARGIN` lines away
+/// from the top/bottom edge of a `height`-row viewport, clamping the margin
+/// down for viewports too short to fit it twice. Returns `scroll` unchanged
+/// if the cursor is already comfortably within it.
+fn clamp_scroll_for_cursor(cursor: u16, scroll: u16, height: u16) -> u16 {
+    let height = height.max(1);
+    let margin = SCROLL_MARGIN.min(height.saturating_sub(1) / 2);
+    if cursor < scroll + margin {
+        cursor.saturating_sub(margin)
+    } else if cursor + margin + 1 > scroll + height {
+        (cursor + margin + 1).saturating_sub(height)
+    } else {
+        scroll
+    }
+}
+
 /// One file's entry in a PR diff: where it starts in the rendered diff lines
 /// (so the file panel can jump the scroll position there) and its +/- counts.
 #[derive(Debug, Clone)]
@@ -1802,13 +1826,7 @@ impl App {
     }
 
     fn scroll_to_cursor(&mut self) {
-        let cursor = self.detail_cursor;
-        let height = self.detail_view_height.max(1);
-        if cursor < self.detail_scroll {
-            self.detail_scroll = cursor;
-        } else if cursor >= self.detail_scroll + height {
-            self.detail_scroll = cursor - height + 1;
-        }
+        self.detail_scroll = clamp_scroll_for_cursor(self.detail_cursor, self.detail_scroll, self.detail_view_height);
     }
 
     /// Moves the detail cursor to the true last line of *content* (not the
@@ -4421,12 +4439,7 @@ impl App {
 
     fn scroll_to_pr_diff_cursor(&mut self) {
         let row = self.pr_diff_row_of_cursor();
-        let height = self.pr_diff_view_height.max(1);
-        if row < self.pr_diff_scroll {
-            self.pr_diff_scroll = row;
-        } else if row >= self.pr_diff_scroll + height {
-            self.pr_diff_scroll = row - height + 1;
-        }
+        self.pr_diff_scroll = clamp_scroll_for_cursor(row, self.pr_diff_scroll, self.pr_diff_view_height);
     }
 
     /// Selects file `idx` and resets scroll/cursor/positions — only one file's diff is shown at a time.
