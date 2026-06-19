@@ -16,15 +16,15 @@ use crate::ui::task_detail::render_annotation_overlay;
 fn render_tab_bar(frame: &mut Frame, area: Rect, tab: &HomeTab) {
     let active = Style::default().fg(Color::Black).bg(Color::Cyan).add_modifier(Modifier::BOLD);
     let inactive = Style::default().fg(Color::DarkGray);
-    let (work_style, repos_style) = match tab {
-        HomeTab::Work => (active, inactive),
-        HomeTab::Repos => (inactive, active),
+    let (repos_style, work_style) = match tab {
+        HomeTab::Repos => (active, inactive),
+        HomeTab::Work => (inactive, active),
     };
     let line = Line::from(vec![
         Span::raw(" "),
-        Span::styled(" Work ", work_style),
-        Span::raw("  "),
         Span::styled(" Repos ", repos_style),
+        Span::raw("  "),
+        Span::styled(" Work ", work_style),
         Span::styled("   Tab to switch", Style::default().fg(Color::DarkGray)),
     ]);
     frame.render_widget(Paragraph::new(line), area);

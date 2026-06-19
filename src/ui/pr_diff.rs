@@ -1,18 +1,22 @@
 use ratatui::{
     Frame,
-    layout::{Constraint, Direction, Layout},
+    layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span, Text},
-    widgets::{Block, Borders, Clear, List, ListItem, Paragraph},
+    widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Wrap},
 };
 
-use crate::app::{App, PrDiffOverlay, PrDiffRow, pr_diff_file_lines};
+use crate::app::{App, PrDiffCommentEntry, PrDiffFocus, PrDiffOverlay, PrDiffRow, pr_diff_file_lines, word_wrap, wrap_width};
 use crate::github::types::Issue;
 use crate::ui::common::{base_layout, centered_rect_fixed, render_status_bar, render_title_bar};
 
-/// Renders the current file's diff rows (one file shown at a time), interleaving
-/// existing/pending comment threads. Built from `app.pr_diff_rows()` — the single
-/// source of truth shared with the cursor/scroll math in app.rs, so they can't drift.
+/// Renders the current file's diff rows (one file shown at a time). Built
+/// from `app.pr_diff_rows()` — the single source of truth shared with the
+/// cursor/scroll math in app.rs, so they can't drift. Each source line is
+/// prefixed with the original (old) and new file line numbers, then a
+/// one-column gutter block when it has a comment thread or local annotation
+/// attached — see `App::pr_diff_comments_by_line` — so the actual content
+/// lives in the side panel instead of inline.
 fn build_diff_rows_styled(app: &App) -> Vec<Line<'static>> {
     let file_header = Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD);
     let path_header = Style::default().fg(Color::White).add_modifier(Modifier::BOLD);
@@ -21,9 +25,7 @@ fn build_diff_rows_styled(app: &App) -> Vec<Line<'static>> {
     let removed = Style::default().fg(Color::Red);
     let context = Style::default().fg(Color::DarkGray);
     let cursor_bg = Style::default().bg(Color::DarkGray).add_modifier(Modifier::BOLD);
-    let posted_header = Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD);
-    let pending_header = Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD);
-    let comment_body = Style::default().fg(Color::White);
+    let line_no_style = Style::default().fg(Color::DarkGray);
 
     let idx = app.pr_diff_file_state.selected().unwrap_or(0);
     let lines = pr_diff_file_lines(&app.pr_diff, &app.pr_diff_files, idx);
@@ -31,6 +33,7 @@ fn build_diff_rows_styled(app: &App) -> Vec<Line<'static>> {
         Some(anchor) => i >= anchor.min(app.pr_diff_cursor) && i <= anchor.max(app.pr_diff_cursor),
         None => i == app.pr_diff_cursor,
     };
+    let comments_by_line = app.pr_diff_comments_by_line();
 
     app.pr_diff_rows()
         .into_iter()
@@ -53,23 +56,95 @@ fn build_diff_rows_styled(app: &App) -> Vec<Line<'static>> {
                 if in_selection(i) {
                     style = style.patch(cursor_bg);
                 }
-                Line::from(Span::styled(line.to_string(), style))
-            }
-            PrDiffRow::CommentHeader { author, pending, created_at } => {
-                let style = if pending { pending_header } else { posted_header };
-                let label = if pending {
-                    format!("  ● pending — {}", author)
-                } else {
-                    format!("  💬 {}  {}", author, Issue::short_date(&created_at))
+                let pos = app.pr_diff_line_positions.get(i as usize).copied().flatten();
+                let old_str = pos.and_then(|p| p.old_line).map(|n| n.to_string()).unwrap_or_default();
+                let new_str = pos.and_then(|p| p.new_line).map(|n| n.to_string()).unwrap_or_default();
+                let line_no = Span::styled(format!("{:>5} {:>5} ", old_str, new_str), line_no_style);
+                let gutter = match comments_by_line.get(&i) {
+                    Some(entries) if entries.iter().any(|e| matches!(e, PrDiffCommentEntry::Pending(_))) => {
+                        Span::styled("▌", Style::default().fg(Color::Yellow))
+                    }
+                    Some(entries) if entries.iter().any(|e| matches!(e, PrDiffCommentEntry::Existing(_))) => {
+                        Span::styled("▌", Style::default().fg(Color::Cyan))
+                    }
+                    Some(_) => Span::styled("▌", Style::default().fg(Color::Green)),
+                    None => Span::raw(" "),
                 };
-                Line::from(Span::styled(label, style))
+                Line::from(vec![line_no, gutter, Span::styled(line.to_string(), style)])
             }
-            PrDiffRow::CommentBody(text) => {
-                Line::from(Span::styled(format!("    {}", text), comment_body))
-            }
-            PrDiffRow::CommentBlank => Line::from(""),
+            PrDiffRow::Blank => Line::from(""),
         })
         .collect()
+}
+
+/// Renders whichever comment entries are attached to the line the cursor is
+/// currently on — empty when there are none, so moving off a highlighted
+/// line clears the panel.
+fn render_pr_diff_comment_panel(frame: &mut Frame, area: Rect, app: &App) {
+    let posted_header = Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD);
+    let pending_header = Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD);
+    let note_header = Style::default().fg(Color::Green).add_modifier(Modifier::BOLD);
+    let comment_body = Style::default().fg(Color::White);
+    let dim = Style::default().fg(Color::DarkGray);
+
+    let panel_focused = app.pr_diff_focus == PrDiffFocus::Comments;
+    let border_style = if panel_focused { Style::default().fg(Color::Cyan) } else { dim };
+    let title = if panel_focused { " Comments — Tab to focus diff " } else { " Comments " };
+    let block = Block::default().title(title).borders(Borders::ALL).border_style(border_style);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let by_line = app.pr_diff_comments_by_line();
+    let entries = by_line.get(&app.pr_diff_cursor);
+    let selected = app.pr_comment_panel_state.selected().unwrap_or(0);
+
+    let mut lines: Vec<Line<'static>> = vec![];
+    match entries {
+        None => {
+            lines.push(Line::from(Span::styled("No comments on this line", dim)));
+        }
+        Some(entries) => {
+            for (i, entry) in entries.iter().enumerate() {
+                let marker = if panel_focused && i == selected { "▶ " } else { "  " };
+                match entry {
+                    PrDiffCommentEntry::Existing(c) => {
+                        lines.push(Line::from(vec![
+                            Span::raw(marker),
+                            Span::styled(
+                                format!("💬 {}  {}", c.user.login, Issue::short_date(&c.created_at)),
+                                posted_header,
+                            ),
+                        ]));
+                        if c.body.trim().is_empty() {
+                            lines.push(Line::from(Span::styled("    (empty)", dim)));
+                        } else {
+                            for wl in word_wrap(&c.body, wrap_width(inner.width, 2)) {
+                                lines.push(Line::from(Span::styled(format!("    {}", wl), comment_body)));
+                            }
+                        }
+                    }
+                    PrDiffCommentEntry::Pending(p) => {
+                        lines.push(Line::from(vec![Span::raw(marker), Span::styled("● pending — you", pending_header)]));
+                        for wl in word_wrap(&p.body, wrap_width(inner.width, 2)) {
+                            lines.push(Line::from(Span::styled(format!("    {}", wl), comment_body)));
+                        }
+                    }
+                    PrDiffCommentEntry::Note(_, n) => {
+                        lines.push(Line::from(vec![
+                            Span::raw(marker),
+                            Span::styled(format!("📝 note  {}", Issue::short_date(&n.created_at)), note_header),
+                        ]));
+                        for wl in word_wrap(&n.text, wrap_width(inner.width, 2)) {
+                            lines.push(Line::from(Span::styled(format!("    {}", wl), comment_body)));
+                        }
+                    }
+                }
+                lines.push(Line::from(""));
+            }
+        }
+    }
+
+    frame.render_widget(Paragraph::new(Text::from(lines)).wrap(Wrap { trim: false }), inner);
 }
 
 pub(crate) fn render_pr_diff_view(frame: &mut Frame, app: &App) {
@@ -93,14 +168,20 @@ pub(crate) fn render_pr_diff_view(frame: &mut Frame, app: &App) {
         &file_pos,
     );
 
+    let main_chunks = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Min(40), Constraint::Length(36)])
+        .split(content_area);
+    let (main_area, panel_area) = (main_chunks[0], main_chunks[1]);
+
     let (diff_area, file_area) = if app.pr_diff_files.is_empty() {
-        (content_area, None)
+        (main_area, None)
     } else {
         let panel_height = (app.pr_diff_files.len() as u16 + 2).min(8);
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([Constraint::Min(0), Constraint::Length(panel_height)])
-            .split(content_area);
+            .split(main_area);
         (chunks[0], Some(chunks[1]))
     };
 
@@ -109,6 +190,8 @@ pub(crate) fn render_pr_diff_view(frame: &mut Frame, app: &App) {
         .block(Block::default().borders(Borders::ALL))
         .scroll((app.pr_diff_scroll, 0));
     frame.render_widget(para, diff_area);
+
+    render_pr_diff_comment_panel(frame, panel_area, app);
 
     if let Some(file_area) = file_area {
         let dim = Style::default().fg(Color::DarkGray);
@@ -132,7 +215,7 @@ pub(crate) fn render_pr_diff_view(frame: &mut Frame, app: &App) {
                 ]))
             })
             .collect();
-        let border_style = if app.pr_diff_files_focused {
+        let border_style = if app.pr_diff_focus == PrDiffFocus::Files {
             Style::default().fg(Color::Cyan)
         } else {
             dim
@@ -150,12 +233,14 @@ pub(crate) fn render_pr_diff_view(frame: &mut Frame, app: &App) {
         frame.render_stateful_widget(list, file_area, &mut state);
     }
 
-    let hint = if app.pr_diff_files_focused {
+    let hint = if app.pr_diff_focus == PrDiffFocus::Files {
         "j/k select file  v toggle viewed  Ctrl+d/u jump 5  g/G first/last  Enter/Tab back to diff  Backspace back"
+    } else if app.pr_diff_focus == PrDiffFocus::Comments {
+        "j/k select entry  Enter edit note  Tab back to diff  Backspace back"
     } else if app.pr_diff_visual_anchor.is_some() {
-        "j/k extend selection  c comment range  v/Esc cancel  [[q/]]q prev/next file"
+        "j/k extend selection  c comment range  a note range  v/Esc cancel  [[q/]]q prev/next file"
     } else {
-        "j/k move  v select  c comment  D delete pending  R submit review  Tab files  Backspace back"
+        "j/k move  v select  c comment  a note  A PR note  n all notes  D delete pending/note  R submit review  Tab panel  Backspace back"
     };
     render_status_bar(frame, status_area, hint, app);
 
@@ -163,7 +248,59 @@ pub(crate) fn render_pr_diff_view(frame: &mut Frame, app: &App) {
         PrDiffOverlay::None => {}
         PrDiffOverlay::Comment => render_pr_comment_overlay(frame, app),
         PrDiffOverlay::Review => render_pr_review_modal(frame, app),
+        PrDiffOverlay::Note => render_pr_note_overlay(frame, app),
+        PrDiffOverlay::AllNotes => render_pr_notes_browser(frame, app),
     }
+}
+
+fn render_pr_notes_browser(frame: &mut Frame, app: &App) {
+    let area = centered_rect_fixed(76, 20, frame.area());
+    frame.render_widget(Clear, area);
+
+    let indices = app.pr_diff_all_note_indices();
+    let block = Block::default()
+        .title(format!(
+            " All Notes ({}) — Enter jump/edit · e edit · D delete · Backspace close ",
+            indices.len()
+        ))
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Green))
+        .style(Style::default().bg(Color::Black));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    if indices.is_empty() {
+        let dim = Style::default().fg(Color::DarkGray);
+        frame.render_widget(
+            Paragraph::new("No notes yet — press a to annotate a line, A for a general PR note.").style(dim),
+            inner,
+        );
+        return;
+    }
+
+    let location_style = Style::default().fg(Color::Cyan);
+    let snippet_style = Style::default().fg(Color::White);
+    let items: Vec<ListItem> = indices
+        .iter()
+        .map(|&idx| {
+            let n = &app.diff_notes[idx];
+            let location = match (&n.path, n.line) {
+                (Some(path), Some(line)) => format!("{}:{}", path, line),
+                _ => "(general PR note)".to_string(),
+            };
+            let snippet = n.text.lines().next().unwrap_or("").to_string();
+            ListItem::new(Line::from(vec![
+                Span::styled(format!("{:<40} ", location), location_style),
+                Span::styled(snippet, snippet_style),
+            ]))
+        })
+        .collect();
+
+    let list = List::new(items)
+        .highlight_style(Style::default().bg(Color::DarkGray).add_modifier(Modifier::BOLD))
+        .highlight_symbol("▶ ");
+    let mut state = app.pr_notes_browser_state.clone();
+    frame.render_stateful_widget(list, inner, &mut state);
 }
 
 fn render_pr_comment_overlay(frame: &mut Frame, app: &App) {
@@ -179,6 +316,22 @@ fn render_pr_comment_overlay(frame: &mut Frame, app: &App) {
     let inner = block.inner(area);
     frame.render_widget(block, area);
     frame.render_widget(&app.pr_comment_input, inner);
+}
+
+fn render_pr_note_overlay(frame: &mut Frame, app: &App) {
+    let area = centered_rect_fixed(65, 12, frame.area());
+    frame.render_widget(Clear, area);
+
+    let mode = if app.pr_note_insert { "-- INSERT -- " } else { "NORMAL" };
+    let label = if app.pr_note_editing.is_some() { "Edit local annotation" } else { "Local annotation — not part of the review" };
+    let block = Block::default()
+        .title(format!(" {}  {}  Esc normal · i insert · Ctrl+s save · Backspace cancel ", label, mode))
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Green))
+        .style(Style::default().bg(Color::Black));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    frame.render_widget(&app.pr_note_input, inner);
 }
 
 fn render_pr_review_modal(frame: &mut Frame, app: &App) {

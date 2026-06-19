@@ -1,8 +1,11 @@
 //! Content shared by the issue detail and PR detail screens — building the
 //! scrollable document and the inline edit overlays. Neither this module nor
 //! `App::compute_layout` (in `app.rs`) branches on issue-vs-PR: PR-only
-//! sections (reviews/checks summary, review comments, PR-only timeline event
-//! kinds) are simply absent from the data when the current issue isn't a PR.
+//! sections (reviews/checks summary, PR-only timeline event kinds) are
+//! simply absent from the data when the current issue isn't a PR. Inline
+//! review comments are deliberately NOT rendered here — they're shown in the
+//! PR Diff View's side panel instead (see `ui/pr_diff.rs`), so they don't
+//! also clutter this document.
 //!
 //! `build_issue_document` (rendering) and `App::compute_layout` (cursor/scroll
 //! bounds) must stay in lockstep: same sections, same order, same wrap
@@ -19,7 +22,7 @@ use ratatui::{
 use crate::app::{
     App, SubIssueRow, word_wrap, wrap_width, pack_metadata_items, DETAIL_BOTTOM_PADDING,
     summarize_reviews, summarize_checks, review_summary_item_texts, check_summary_item_texts,
-    pr_review_threads,
+    strip_html_comments,
 };
 use crate::github::types::{Issue, ProjectFieldType, TimelineEventKind};
 use crate::ui::common::{centered_rect, centered_rect_fixed, hex_to_color, highlight_cursor, label_span, sep_line};
@@ -232,11 +235,11 @@ pub(crate) fn build_issue_document(app: &App, width: u16, cursor: u16) -> Vec<Li
 
     // ── Description ──
     push!(sep_line("Description", width));
-    let body = issue.body.as_deref().unwrap_or("");
+    let body = strip_html_comments(issue.body.as_deref().unwrap_or(""));
     if body.trim().is_empty() {
         push!(Line::from(Span::styled("  (No description)", dim)));
     } else {
-        for wline in word_wrap(body, wrap_width(width, 2)) {
+        for wline in word_wrap(&body, wrap_width(width, 2)) {
             push!(Line::from(format!("  {}", wline)));
         }
     }
@@ -254,32 +257,6 @@ pub(crate) fn build_issue_document(app: &App, width: u16, cursor: u16) -> Vec<Li
             for (row_idx, row) in sub_rows.iter().enumerate() {
                 let is_cursor = app.detail_layout.sub_issue_lines.get(row_idx).copied() == Some(lnum);
                 push!(build_sub_issue_line(row, is_cursor));
-            }
-            push!(Line::from(""));
-        }
-    }
-
-    // ── Review Comments ──
-    let review_threads = pr_review_threads(&app.pr_review_comments);
-    if !review_threads.is_empty() {
-        push!(sep_line(&format!("Review Comments  ({} threads)", review_threads.len()), width));
-        for (path, line, thread_comments) in &review_threads {
-            for wl in word_wrap(&format!("{}:{}", path, line), wrap_width(width, 2)) {
-                push!(Line::from(Span::styled(format!("  {}", wl), dim)));
-            }
-            for c in thread_comments {
-                let date = Issue::short_date(&c.created_at).to_string();
-                push!(Line::from(Span::styled(
-                    format!("    {}  {}", c.user.login, date),
-                    white,
-                )));
-                if c.body.trim().is_empty() {
-                    push!(Line::from(Span::styled("      (empty)", dim)));
-                } else {
-                    for wl in word_wrap(&c.body, wrap_width(width, 6)) {
-                        push!(Line::from(format!("      {}", wl)));
-                    }
-                }
             }
             push!(Line::from(""));
         }

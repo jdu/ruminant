@@ -1,6 +1,7 @@
 mod app;
 mod cache;
 mod config;
+mod diff_notes;
 mod github;
 mod tasks;
 mod ui;

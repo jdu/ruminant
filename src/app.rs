@@ -7,6 +7,7 @@ use tui_textarea::TextArea;
 
 use crate::cache;
 use crate::config::RepoConfig;
+use crate::diff_notes::{self, DiffNote};
 use crate::github::types::*;
 use crate::github::GitHubClient;
 use crate::tasks::{self, Annotation, Task, TaskStatus};
@@ -79,6 +80,57 @@ pub fn word_wrap(text: &str, max_width: usize) -> Vec<String> {
 /// more visual rows than `compute_layout` counted, desyncing scroll bounds.
 pub fn wrap_width(view_width: u16, indent: usize) -> usize {
     (view_width as usize).saturating_sub(indent).clamp(10, BODY_WRAP_WIDTH)
+}
+
+/// Strips HTML comment blocks (`<!-- ... -->`, possibly spanning multiple
+/// lines) from a description body before display. GitHub hides these when
+/// rendering markdown — they're typically template boilerplate like
+/// "describe your changes here" — but we render the raw body text, so we
+/// have to hide them ourselves. An unterminated `<!--` drops everything
+/// after it. Also collapses the runs of blank lines that stripping a
+/// comment block typically leaves behind, down to a single blank line —
+/// both `compute_layout` and `build_issue_document` call this same
+/// function, so they can't disagree on the resulting line count.
+pub fn strip_html_comments(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    loop {
+        match rest.find("<!--") {
+            None => {
+                out.push_str(rest);
+                break;
+            }
+            Some(start) => {
+                out.push_str(&rest[..start]);
+                match rest[start..].find("-->") {
+                    Some(end_rel) => rest = &rest[start + end_rel + 3..],
+                    None => break,
+                }
+            }
+        }
+    }
+    collapse_blank_lines(&out)
+}
+
+/// Collapses runs of 2+ consecutive blank (whitespace-only) lines down to a
+/// single blank line.
+fn collapse_blank_lines(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut prev_blank = false;
+    let mut first = true;
+    for line in text.lines() {
+        let blank = line.trim().is_empty();
+        if blank && prev_blank {
+            continue;
+        }
+        if !first {
+            out.push('\n');
+        }
+        out.push_str(line);
+        first = false;
+        prev_blank = blank;
+    }
+    out
 }
 
 /// Greedily packs items of known display width onto as few lines as possible
@@ -190,16 +242,23 @@ pub fn compute_diff_line_positions(lines: &[&str]) -> Vec<Option<DiffLinePos>> {
     for line in lines {
         if line.starts_with("@@") {
             in_hunk = true;
-            // "@@ -old_start,old_count +new_start,new_count @@ optional context"
-            let mut old_start = 0u32;
-            let mut new_start = 0u32;
-            for part in line.split_whitespace() {
-                if let Some(rest) = part.strip_prefix('-') {
-                    old_start = rest.split(',').next().unwrap_or("0").parse().unwrap_or(0);
-                } else if let Some(rest) = part.strip_prefix('+') {
-                    new_start = rest.split(',').next().unwrap_or("0").parse().unwrap_or(0);
-                }
-            }
+            // "@@ -old_start,old_count +new_start,new_count @@ optional context" —
+            // only the 2nd/3rd whitespace-separated tokens are the ranges; the
+            // optional trailing context (e.g. a function signature) can itself
+            // contain a `-` token (like `->`), so it must NOT be scanned for one.
+            let mut parts = line.split_whitespace().skip(1);
+            let old_start = parts
+                .next()
+                .and_then(|p| p.strip_prefix('-'))
+                .and_then(|p| p.split(',').next())
+                .and_then(|n| n.parse().ok())
+                .unwrap_or(0);
+            let new_start = parts
+                .next()
+                .and_then(|p| p.strip_prefix('+'))
+                .and_then(|p| p.split(',').next())
+                .and_then(|n| n.parse().ok())
+                .unwrap_or(0);
             old_line = old_start;
             new_line = new_start;
             out.push(None);
@@ -254,16 +313,28 @@ impl From<&PendingReviewComment> for ReviewCommentInput {
     }
 }
 
-/// One row in the diff pane's rendered document — either a real diff line, or
-/// part of a comment thread attached underneath one. Built once per render by
-/// `App::pr_diff_rows`, the single source of truth shared by cursor/scroll math
-/// (app.rs) and styling (ui/mod.rs).
+/// One row in the diff pane's rendered document: a real diff line, or a
+/// trailing blank padding line (see `DETAIL_BOTTOM_PADDING`). Comment threads
+/// are no longer inlined here — they're shown in the side panel instead, see
+/// `App::pr_diff_comments_by_line`. Built once per render by `App::pr_diff_rows`,
+/// the single source of truth shared by cursor/scroll math (app.rs) and
+/// styling (ui/pr_diff.rs).
 #[derive(Debug, Clone)]
 pub enum PrDiffRow {
     Source(u16),
-    CommentHeader { author: String, pending: bool, created_at: String },
-    CommentBody(String),
-    CommentBlank,
+    Blank,
+}
+
+/// One comment attached to a diff line, for the side panel — either an
+/// existing (posted) review comment or one queued locally and not yet
+/// submitted.
+pub enum PrDiffCommentEntry<'a> {
+    Existing(&'a PrReviewComment),
+    Pending(&'a PendingReviewComment),
+    /// Carries its index into `App::diff_notes` alongside the borrow, so the
+    /// Comments panel can jump straight to editing it without re-deriving
+    /// which note was selected.
+    Note(usize, &'a DiffNote),
 }
 
 /// Which overlay (if any) is active over the PR diff view.
@@ -272,6 +343,20 @@ pub enum PrDiffOverlay {
     None,
     Comment,
     Review,
+    Note,
+    /// Browses every local note for the current PR (line-anchored and
+    /// general), across all files.
+    AllNotes,
+}
+
+/// Which pane has keyboard focus in the PR diff view. `Tab` cycles
+/// Diff → Files → Comments → Diff (skipping `Files` when there's only one
+/// file, since that panel isn't rendered in that case).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum PrDiffFocus {
+    Diff,
+    Files,
+    Comments,
 }
 
 /// Per-reviewer approval state, deduped to each reviewer's most recent review.
@@ -409,26 +494,6 @@ pub fn check_summary_item_texts(summary: &CheckSummary) -> Vec<String> {
         items.push(format!("✗ {}  ", name));
     }
     items
-}
-
-/// Groups PR review comments into threads sorted by (path, line).
-/// Each entry is `(path, line, sorted_comments_in_thread)`.
-pub fn pr_review_threads(comments: &[PrReviewComment]) -> Vec<(String, u32, Vec<&PrReviewComment>)> {
-    let mut map: HashMap<u64, Vec<&PrReviewComment>> = HashMap::new();
-    for c in comments {
-        map.entry(c.in_reply_to_id.unwrap_or(c.id)).or_default().push(c);
-    }
-    let mut threads: Vec<(String, u32, Vec<&PrReviewComment>)> = map
-        .into_values()
-        .filter_map(|mut cs| {
-            cs.sort_by(|a, b| a.created_at.cmp(&b.created_at));
-            let root = cs.iter().find(|c| c.in_reply_to_id.is_none()).or_else(|| cs.first())?;
-            let line = root.line.or(root.original_line)?;
-            Some((root.path.clone(), line, cs))
-        })
-        .collect();
-    threads.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
-    threads
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -720,7 +785,12 @@ pub struct App {
     pub pr_diff_view_height: u16,
     pub pr_diff_files: Vec<DiffFileEntry>,
     pub pr_diff_file_state: ListState,
-    pub pr_diff_files_focused: bool,
+    pub pr_diff_focus: PrDiffFocus,
+    /// Selection index into whichever entries `pr_diff_comments_by_line`
+    /// returns for `pr_diff_cursor`, used only while `pr_diff_focus ==
+    /// Comments`. Reset to 0 whenever the cursor moves or the panel gains
+    /// focus, since the entry list itself can change line-to-line.
+    pub pr_comment_panel_state: ListState,
     /// Accumulates `[`/`]` keystrokes while matching a `[[q` or `]]q` prefix.
     pub pr_diff_key_buffer: String,
 
@@ -736,6 +806,22 @@ pub struct App {
     pub pr_comment_input: TextArea<'static>,
     pub pr_comment_insert: bool,
     pub pr_comment_target: Option<(u16, u16)>,
+    /// Local, non-review annotations on diff lines — never sent to GitHub.
+    /// Loaded once at startup and filtered to the current PR on demand.
+    pub diff_notes: Vec<DiffNote>,
+    pub pr_note_input: TextArea<'static>,
+    pub pr_note_insert: bool,
+    pub pr_note_target: Option<(u16, u16)>,
+    /// Index into `diff_notes` of the note being edited via the Comments
+    /// panel, if any. `None` means the Note overlay is creating a new note
+    /// (the normal `a` flow) rather than editing an existing one.
+    pub pr_note_editing: Option<usize>,
+    /// Set by `A` to mark the in-progress Note overlay as a general PR-level
+    /// note (no `pr_note_target`) rather than a line-anchored one.
+    pub pr_note_is_general: bool,
+    /// Selection index into `App::pr_diff_all_note_indices()`, used by the
+    /// `AllNotes` overlay.
+    pub pr_notes_browser_state: ListState,
     pub pr_review_body: TextArea<'static>,
     pub pr_review_body_focused: bool,
     pub pr_review_body_insert: bool,
@@ -885,7 +971,8 @@ impl App {
             pr_diff_view_height: 20,
             pr_diff_files: vec![],
             pr_diff_file_state: ListState::default(),
-            pr_diff_files_focused: false,
+            pr_diff_focus: PrDiffFocus::Diff,
+            pr_comment_panel_state: ListState::default(),
             pr_diff_key_buffer: String::new(),
             pr_head_sha: String::new(),
             pr_review_comments: vec![],
@@ -898,6 +985,13 @@ impl App {
             pr_comment_input: TextArea::default(),
             pr_comment_insert: false,
             pr_comment_target: None,
+            diff_notes: diff_notes::load(),
+            pr_note_input: TextArea::default(),
+            pr_note_insert: false,
+            pr_note_target: None,
+            pr_note_editing: None,
+            pr_note_is_general: false,
+            pr_notes_browser_state: ListState::default(),
             pr_review_body: TextArea::default(),
             pr_review_body_focused: false,
             pr_review_body_insert: false,
@@ -955,7 +1049,7 @@ impl App {
             sub_issues_loading: false,
             sub_issues_rx: None,
             detail_history: vec![],
-            home_tab: HomeTab::Work,
+            home_tab: HomeTab::Repos,
             tasks: vec![],
             work_assigned_issues: vec![],
             work_list_state: ListState::default(),
@@ -1573,11 +1667,11 @@ impl App {
         // Description
         lnum += 1; // separator
         let body_start = lnum;
-        let body = issue.body.as_deref().unwrap_or("");
+        let body = strip_html_comments(issue.body.as_deref().unwrap_or(""));
         let body_lines = if body.trim().is_empty() {
             1usize
         } else {
-            word_wrap(body, wrap_width(self.detail_view_width, 2)).len()
+            word_wrap(&body, wrap_width(self.detail_view_width, 2)).len()
         };
         lnum += body_lines as u16;
         let body_end = lnum - 1;
@@ -1596,22 +1690,6 @@ impl App {
                 for _ in &rows {
                     sub_issue_lines.push(lnum);
                     lnum += 1;
-                }
-                lnum += 1; // blank
-            }
-        }
-
-        // Review Comments
-        let review_threads = pr_review_threads(&self.pr_review_comments);
-        if !review_threads.is_empty() {
-            lnum += 1; // separator
-            for (path, line, thread_comments) in &review_threads {
-                let header = format!("{}:{}", path, line);
-                lnum += word_wrap(&header, wrap_width(self.detail_view_width, 2)).len() as u16; // path:line header
-                for c in thread_comments {
-                    lnum += 1; // author/date
-                    let clines = if c.body.trim().is_empty() { 1 } else { word_wrap(&c.body, wrap_width(self.detail_view_width, 6)).len() };
-                    lnum += clines as u16;
                 }
                 lnum += 1; // blank
             }
@@ -3836,7 +3914,7 @@ impl App {
         self.pr_diff_scroll = 0;
         self.pr_diff = String::new();
         self.pr_diff_files = vec![];
-        self.pr_diff_files_focused = false;
+        self.pr_diff_focus = PrDiffFocus::Diff;
         self.pr_diff_key_buffer.clear();
         self.pr_diff_overlay = PrDiffOverlay::None;
         self.status = Some("Loading diff…".into());
@@ -3911,15 +3989,68 @@ impl App {
         }
         self.pr_diff_cursor = cur;
         self.scroll_to_pr_diff_cursor();
+        self.pr_comment_panel_state.select(Some(0));
     }
 
-    /// Builds the diff pane's rendered document for the current file: each real
-    /// diff line, with existing/pending comment threads inlined right after the
-    /// line they're attached to. The single source of truth for both row-counting
-    /// (here) and styling (ui/mod.rs's `build_diff_rows_styled`).
+    /// Builds the diff pane's rendered document for the current file: one row
+    /// per real diff line, plus trailing blank padding. The single source of
+    /// truth for both row-counting (here) and styling (ui/pr_diff.rs's
+    /// `build_diff_rows_styled`). Comment threads are looked up separately —
+    /// see `pr_diff_comments_by_line` — since they're shown in the side panel
+    /// rather than inlined into this document.
     pub fn pr_diff_rows(&self) -> Vec<PrDiffRow> {
         let idx = self.pr_diff_file_state.selected().unwrap_or(0);
         let lines = pr_diff_file_lines(&self.pr_diff, &self.pr_diff_files, idx);
+        let mut rows: Vec<PrDiffRow> = (0..lines.len() as u16).map(PrDiffRow::Source).collect();
+        for _ in 0..DETAIL_BOTTOM_PADDING {
+            rows.push(PrDiffRow::Blank);
+        }
+        rows
+    }
+
+    /// Resolves a (line, side) target — the same shape GitHub's review
+    /// comment API and our local notes both use — to the diff row index it
+    /// falls on in the currently selected file, if any.
+    fn resolve_diff_target_row(&self, line: u32, side: &str) -> Option<u16> {
+        self.pr_diff_line_positions
+            .iter()
+            .position(|p| {
+                p.map(|pos| if side == "LEFT" { pos.old_line == Some(line) } else { pos.new_line == Some(line) })
+                    .unwrap_or(false)
+            })
+            .map(|i| i as u16)
+    }
+
+    /// Resolves a multi-line anchor (`start_line`/`start_side` through
+    /// `line`/`side`) to an inclusive display-row range. Each endpoint is
+    /// resolved independently via `resolve_diff_target_row` so the range
+    /// still tracks correctly if the diff is re-fetched at a different
+    /// width; falls back to a single-row range when there's no start side
+    /// (single-line note/comment) or the start side fails to resolve.
+    fn resolve_diff_target_range(
+        &self,
+        start_line: Option<u32>,
+        start_side: Option<&str>,
+        line: u32,
+        side: &str,
+    ) -> Option<(u16, u16)> {
+        let end_row = self.resolve_diff_target_row(line, side)?;
+        let start_row = match (start_line, start_side) {
+            (Some(sl), Some(ss)) => self.resolve_diff_target_row(sl, ss).unwrap_or(end_row),
+            _ => end_row,
+        };
+        Some((start_row.min(end_row), start_row.max(end_row)))
+    }
+
+    /// Resolves existing (posted) review comment threads, pending (queued,
+    /// not yet submitted) comments, and local notes for the currently
+    /// selected file, keyed by every diff row index they span — a
+    /// multi-line entry appears under each row in its range, not just the
+    /// last one, so the gutter highlight and side panel both cover the full
+    /// selection. Existing comments for a row come before pending ones,
+    /// matching display order.
+    pub fn pr_diff_comments_by_line(&self) -> HashMap<u16, Vec<PrDiffCommentEntry<'_>>> {
+        let idx = self.pr_diff_file_state.selected().unwrap_or(0);
         let path = self.pr_diff_files.get(idx).map(|f| f.path.clone()).unwrap_or_default();
 
         // Group existing comments into threads (root id -> comments), this file only.
@@ -3931,70 +4062,53 @@ impl App {
             threads.entry(c.in_reply_to_id.unwrap_or(c.id)).or_default().push(c);
         }
         // Resolve each thread to the source line its root comment targets.
-        let mut threads_by_line: HashMap<u16, Vec<&PrReviewComment>> = HashMap::new();
+        let mut by_line: HashMap<u16, Vec<PrDiffCommentEntry>> = HashMap::new();
         for (root_id, mut comments) in threads {
             comments.sort_by(|a, b| a.created_at.cmp(&b.created_at));
             let root = comments.iter().find(|c| c.id == root_id).or(comments.first());
             let Some(root) = root else { continue };
             let Some(line) = root.line.or(root.original_line) else { continue };
             let side = root.side.as_deref().unwrap_or("RIGHT");
-            let target = self.pr_diff_line_positions.iter().position(|p| {
-                p.map(|pos| if side == "LEFT" { pos.old_line == Some(line) } else { pos.new_line == Some(line) })
-                    .unwrap_or(false)
-            });
-            if let Some(target) = target {
-                threads_by_line.entry(target as u16).or_default().extend(comments);
+            if let Some((start_row, end_row)) =
+                self.resolve_diff_target_range(root.start_line, root.start_side.as_deref(), line, side)
+            {
+                for row in start_row..=end_row {
+                    by_line.entry(row).or_default().extend(comments.iter().copied().map(PrDiffCommentEntry::Existing));
+                }
             }
         }
 
-        let mut pending_by_line: HashMap<u16, Vec<&PendingReviewComment>> = HashMap::new();
         for p in &self.pr_pending_comments {
             if p.path == path {
-                pending_by_line.entry(p.display_end).or_default().push(p);
+                for row in p.display_start..=p.display_end {
+                    by_line.entry(row).or_default().push(PrDiffCommentEntry::Pending(p));
+                }
             }
         }
 
-        let mut rows = vec![];
-        for i in 0..lines.len() as u16 {
-            rows.push(PrDiffRow::Source(i));
-            if let Some(comments) = threads_by_line.get(&i) {
-                for c in comments {
-                    rows.push(PrDiffRow::CommentHeader {
-                        author: c.user.login.clone(),
-                        pending: false,
-                        created_at: c.created_at.clone(),
-                    });
-                    for wl in word_wrap(&c.body, BODY_WRAP_WIDTH) {
-                        rows.push(PrDiffRow::CommentBody(wl));
-                    }
-                    rows.push(PrDiffRow::CommentBlank);
-                }
+        let (owner, repo, number) = match (self.current_repo(), &self.current_issue) {
+            (Some(r), Some(i)) => (r.owner.as_str(), r.name.as_str(), i.number),
+            _ => ("", "", 0),
+        };
+        for (note_idx, n) in self.diff_notes.iter().enumerate() {
+            if n.owner != owner || n.repo != repo || n.pr_number != number || n.path.as_deref() != Some(path.as_str()) {
+                continue;
             }
-            if let Some(pendings) = pending_by_line.get(&i) {
-                for p in pendings {
-                    rows.push(PrDiffRow::CommentHeader {
-                        author: "you".into(),
-                        pending: true,
-                        created_at: String::new(),
-                    });
-                    for wl in word_wrap(&p.body, BODY_WRAP_WIDTH) {
-                        rows.push(PrDiffRow::CommentBody(wl));
-                    }
-                    rows.push(PrDiffRow::CommentBlank);
+            let (Some(line), Some(side)) = (n.line, n.side.as_deref()) else { continue };
+            if let Some((start_row, end_row)) = self.resolve_diff_target_range(n.start_line, n.start_side.as_deref(), line, side) {
+                for row in start_row..=end_row {
+                    by_line.entry(row).or_default().push(PrDiffCommentEntry::Note(note_idx, n));
                 }
             }
         }
-        for _ in 0..DETAIL_BOTTOM_PADDING {
-            rows.push(PrDiffRow::CommentBlank);
-        }
-        rows
+
+        by_line
     }
 
     fn pr_diff_row_of_cursor(&self) -> u16 {
-        self.pr_diff_rows()
-            .iter()
-            .position(|r| matches!(r, PrDiffRow::Source(i) if *i == self.pr_diff_cursor))
-            .unwrap_or(0) as u16
+        // `pr_diff_rows()` is `Source(0), Source(1), ..., Blank...`, so the
+        // cursor's source-line index is also its row index.
+        self.pr_diff_cursor
     }
 
     fn scroll_to_pr_diff_cursor(&mut self) {
@@ -4058,6 +4172,180 @@ impl App {
         } else {
             pos.old_line.map(|ol| (ol, "LEFT".to_string()))
         }
+    }
+
+    /// Index into `self.diff_notes` of the local annotation (if any) sitting
+    /// on the cursor's current line, for `D` to delete.
+    fn pr_diff_note_at_cursor(&self) -> Option<usize> {
+        let idx = self.pr_diff_file_state.selected().unwrap_or(0);
+        let path = self.pr_diff_files.get(idx).map(|f| f.path.clone())?;
+        let (owner, repo, number) = match (self.current_repo(), &self.current_issue) {
+            (Some(r), Some(i)) => (r.owner.as_str(), r.name.as_str(), i.number),
+            _ => return None,
+        };
+        let cursor = self.pr_diff_cursor;
+        self.diff_notes.iter().position(|n| {
+            n.owner == owner && n.repo == repo && n.pr_number == number && n.path.as_deref() == Some(path.as_str())
+                && match (n.line, n.side.as_deref()) {
+                    (Some(line), Some(side)) => self
+                        .resolve_diff_target_range(n.start_line, n.start_side.as_deref(), line, side)
+                        .is_some_and(|(start, end)| cursor >= start && cursor <= end),
+                    _ => false,
+                }
+        })
+    }
+
+    /// Number of side-panel entries (existing/pending comments + notes)
+    /// attached to the row the cursor is currently on — drives clamping for
+    /// `move_pr_comment_panel_selection` and the `G` jump-to-last handler.
+    fn pr_diff_panel_entry_count(&self) -> usize {
+        self.pr_diff_comments_by_line().get(&self.pr_diff_cursor).map(|v| v.len()).unwrap_or(0)
+    }
+
+    /// Moves the Comments-panel selection by `delta`, clamped to the
+    /// current row's entry list (which can be empty or shrink/grow as the
+    /// cursor moves between rows).
+    fn move_pr_comment_panel_selection(&mut self, delta: i32) {
+        let len = self.pr_diff_panel_entry_count();
+        if len == 0 {
+            self.pr_comment_panel_state.select(Some(0));
+            return;
+        }
+        let cur = self.pr_comment_panel_state.selected().unwrap_or(0) as i32;
+        let next = (cur + delta).clamp(0, len as i32 - 1);
+        self.pr_comment_panel_state.select(Some(next as usize));
+    }
+
+    /// Opens the Note overlay pre-filled for editing whichever entry is
+    /// selected in the Comments panel, if it's a local note — existing
+    /// (posted) and pending review comments aren't editable from here.
+    fn edit_selected_panel_note(&mut self) {
+        let cursor = self.pr_diff_cursor;
+        let selected = self.pr_comment_panel_state.selected().unwrap_or(0);
+        let by_line = self.pr_diff_comments_by_line();
+        let target = match by_line.get(&cursor).and_then(|entries| entries.get(selected)) {
+            Some(PrDiffCommentEntry::Note(idx, n)) => Some((*idx, n.text.clone())),
+            _ => None,
+        };
+        drop(by_line);
+        let Some((idx, text)) = target else {
+            self.status = Some("Only local notes can be edited here".into());
+            return;
+        };
+        self.start_editing_note(idx, text);
+    }
+
+    /// Opens the Note overlay pre-filled with `text`, editing `diff_notes[idx]`
+    /// in place on save rather than creating a new note. Editing never
+    /// repositions a note — only its text changes — so this works the same
+    /// for line-anchored and general PR-level notes.
+    fn start_editing_note(&mut self, idx: usize, text: String) {
+        self.pr_note_input = TextArea::new(text.lines().map(String::from).collect());
+        self.pr_note_insert = false;
+        self.pr_note_editing = Some(idx);
+        self.pr_note_target = None;
+        self.pr_note_is_general = false;
+        self.pr_diff_overlay = PrDiffOverlay::Note;
+        self.pr_diff_focus = PrDiffFocus::Diff;
+    }
+
+    /// All `diff_notes` indices for the current PR (line-anchored and
+    /// general), sorted with general notes first, then file notes grouped
+    /// by path and ordered by line — the order the `AllNotes` browser
+    /// displays them in.
+    pub fn pr_diff_all_note_indices(&self) -> Vec<usize> {
+        let (owner, repo, number) = match (self.current_repo(), &self.current_issue) {
+            (Some(r), Some(i)) => (r.owner.clone(), r.name.clone(), i.number),
+            _ => return vec![],
+        };
+        let mut indices: Vec<usize> = self
+            .diff_notes
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| n.owner == owner && n.repo == repo && n.pr_number == number)
+            .map(|(i, _)| i)
+            .collect();
+        indices.sort_by(|&a, &b| {
+            let (na, nb) = (&self.diff_notes[a], &self.diff_notes[b]);
+            match (&na.path, &nb.path) {
+                (None, None) => na.created_at.cmp(&nb.created_at),
+                (None, Some(_)) => std::cmp::Ordering::Less,
+                (Some(_), None) => std::cmp::Ordering::Greater,
+                (Some(pa), Some(pb)) => pa.cmp(pb).then(na.line.cmp(&nb.line)),
+            }
+        });
+        indices
+    }
+
+    /// Switches to `diff_notes[note_idx]`'s file and scrolls its cursor to
+    /// the note's start line — used by `AllNotes` to jump from a note to
+    /// where it's anchored. No-ops (with a status message) if the note's
+    /// file isn't part of this diff or it's a general note with no line.
+    fn jump_to_note(&mut self, note_idx: usize) {
+        let Some(note) = self.diff_notes.get(note_idx).cloned() else { return };
+        let Some(path) = note.path.clone() else { return };
+        let Some(file_idx) = self.pr_diff_files.iter().position(|f| f.path == path) else {
+            self.status = Some("File not found in this diff".into());
+            return;
+        };
+        self.jump_to_pr_diff_file(file_idx);
+        if let (Some(line), Some(side)) = (note.line, note.side.as_deref())
+            && let Some((start_row, _)) = self.resolve_diff_target_range(note.start_line, note.start_side.as_deref(), line, side)
+        {
+            self.pr_diff_cursor = start_row;
+            self.scroll_to_pr_diff_cursor();
+        }
+        self.pr_diff_focus = PrDiffFocus::Diff;
+        self.pr_diff_overlay = PrDiffOverlay::None;
+    }
+
+    fn handle_pr_notes_browser(&mut self, key: KeyEvent) -> Result<()> {
+        let indices = self.pr_diff_all_note_indices();
+        match key.code {
+            KeyCode::Char('q') | KeyCode::Backspace | KeyCode::Esc => {
+                self.pr_diff_overlay = PrDiffOverlay::None;
+            }
+            KeyCode::Char('j') | KeyCode::Down if !indices.is_empty() => {
+                let cur = self.pr_notes_browser_state.selected().unwrap_or(0);
+                self.pr_notes_browser_state.select(Some((cur + 1).min(indices.len() - 1)));
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                let cur = self.pr_notes_browser_state.selected().unwrap_or(0);
+                self.pr_notes_browser_state.select(Some(cur.saturating_sub(1)));
+            }
+            KeyCode::Char('g') => self.pr_notes_browser_state.select(Some(0)),
+            KeyCode::Char('G') if !indices.is_empty() => {
+                self.pr_notes_browser_state.select(Some(indices.len() - 1));
+            }
+            KeyCode::Enter => {
+                if let Some(&note_idx) = indices.get(self.pr_notes_browser_state.selected().unwrap_or(0)) {
+                    if self.diff_notes.get(note_idx).is_some_and(|n| n.path.is_some()) {
+                        self.jump_to_note(note_idx);
+                    } else if let Some(text) = self.diff_notes.get(note_idx).map(|n| n.text.clone()) {
+                        self.start_editing_note(note_idx, text);
+                    }
+                }
+            }
+            KeyCode::Char('e') => {
+                if let Some(&note_idx) = indices.get(self.pr_notes_browser_state.selected().unwrap_or(0))
+                    && let Some(text) = self.diff_notes.get(note_idx).map(|n| n.text.clone())
+                {
+                    self.start_editing_note(note_idx, text);
+                }
+            }
+            KeyCode::Char('D') => {
+                if let Some(&note_idx) = indices.get(self.pr_notes_browser_state.selected().unwrap_or(0)) {
+                    self.diff_notes.remove(note_idx);
+                    let _ = diff_notes::save(&self.diff_notes);
+                    let new_len = self.pr_diff_all_note_indices().len();
+                    let cur = self.pr_notes_browser_state.selected().unwrap_or(0);
+                    self.pr_notes_browser_state.select(Some(if new_len == 0 { 0 } else { cur.min(new_len - 1) }));
+                    self.status = Some("Note removed".into());
+                }
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     fn submit_pending_comment(&mut self) -> Result<()> {
@@ -4126,6 +4414,131 @@ impl App {
                     self.pr_comment_insert = false;
                     self.pr_comment_input = TextArea::default();
                     self.pr_comment_target = None;
+                }
+                VimAction::Stay => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Saves the in-progress local annotation — never sent to GitHub, just
+    /// kept in `diff_notes.json` alongside the review. Editing an existing
+    /// note (`pr_note_editing` set) only ever updates its text, regardless
+    /// of whether it's line-anchored or general — its position never moves.
+    /// Otherwise creates either a general PR-level note (`pr_note_is_general`,
+    /// no file/line) or a line-anchored one resolved from `pr_note_target`,
+    /// mirroring `submit_pending_comment`'s line/side resolution.
+    fn submit_pr_note(&mut self) -> Result<()> {
+        let text = self.pr_note_input.lines().join("\n");
+        if text.trim().is_empty() {
+            self.error = Some("Annotation cannot be empty".into());
+            return Ok(());
+        }
+
+        if let Some(edit_idx) = self.pr_note_editing.take() {
+            if let Some(existing) = self.diff_notes.get_mut(edit_idx) {
+                existing.text = text;
+            }
+            let _ = diff_notes::save(&self.diff_notes);
+            self.status = Some("Annotation updated".into());
+            self.pr_diff_overlay = PrDiffOverlay::None;
+            self.pr_note_insert = false;
+            self.pr_note_input = TextArea::default();
+            self.pr_note_target = None;
+            self.pr_note_is_general = false;
+            return Ok(());
+        }
+
+        let Some((owner, repo, number)) = (match (self.current_repo(), &self.current_issue) {
+            (Some(r), Some(i)) => Some((r.owner.clone(), r.name.clone(), i.number)),
+            _ => None,
+        }) else {
+            self.pr_diff_overlay = PrDiffOverlay::None;
+            return Ok(());
+        };
+
+        let note = if self.pr_note_is_general {
+            DiffNote {
+                owner,
+                repo,
+                pr_number: number,
+                path: None,
+                line: None,
+                side: None,
+                start_line: None,
+                start_side: None,
+                text,
+                created_at: diff_notes::now(),
+            }
+        } else {
+            let Some((start, end)) = self.pr_note_target else {
+                self.pr_diff_overlay = PrDiffOverlay::None;
+                return Ok(());
+            };
+            let idx = self.pr_diff_file_state.selected().unwrap_or(0);
+            let Some(path) = self.pr_diff_files.get(idx).map(|f| f.path.clone()) else {
+                self.pr_diff_overlay = PrDiffOverlay::None;
+                return Ok(());
+            };
+            let Some((line, side)) = self.pr_diff_api_line_side(end) else {
+                self.error = Some("Cannot annotate this line".into());
+                self.pr_diff_overlay = PrDiffOverlay::None;
+                return Ok(());
+            };
+            let (start_line, start_side) = if start != end {
+                match self.pr_diff_api_line_side(start) {
+                    Some((sl, ss)) => (Some(sl), Some(ss)),
+                    None => (None, None),
+                }
+            } else {
+                (None, None)
+            };
+            DiffNote {
+                owner,
+                repo,
+                pr_number: number,
+                path: Some(path),
+                line: Some(line),
+                side: Some(side),
+                start_line,
+                start_side,
+                text,
+                created_at: diff_notes::now(),
+            }
+        };
+        let is_general = self.pr_note_is_general;
+        self.diff_notes.push(note);
+        let _ = diff_notes::save(&self.diff_notes);
+        self.status = Some(if is_general { "PR note saved".into() } else { "Annotation saved".into() });
+        self.pr_diff_overlay = PrDiffOverlay::None;
+        self.pr_note_insert = false;
+        self.pr_note_input = TextArea::default();
+        self.pr_note_target = None;
+        self.pr_note_is_general = false;
+        Ok(())
+    }
+
+    async fn handle_pr_note_overlay(&mut self, key: KeyEvent) -> Result<()> {
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('s') {
+            return self.submit_pr_note();
+        }
+        if self.pr_note_insert {
+            match key.code {
+                KeyCode::Esc => self.pr_note_insert = false,
+                _ => { self.pr_note_input.input(tui_textarea::Input::from(key)); }
+            }
+        } else {
+            let mut pending = self.normal_pending.take();
+            let action = apply_vim_normal(&mut self.pr_note_input, key, &mut pending);
+            self.normal_pending = pending;
+            match action {
+                VimAction::EnterInsert => self.pr_note_insert = true,
+                VimAction::Cancel => {
+                    self.pr_diff_overlay = PrDiffOverlay::None;
+                    self.pr_note_insert = false;
+                    self.pr_note_input = TextArea::default();
+                    self.pr_note_target = None;
+                    self.pr_note_editing = None;
                 }
                 VimAction::Stay => {}
             }
@@ -4212,6 +4625,8 @@ impl App {
         match self.pr_diff_overlay {
             PrDiffOverlay::Comment => return self.handle_pr_comment_overlay(key).await,
             PrDiffOverlay::Review => return self.handle_pr_review_modal(key).await,
+            PrDiffOverlay::Note => return self.handle_pr_note_overlay(key).await,
+            PrDiffOverlay::AllNotes => return self.handle_pr_notes_browser(key),
             PrDiffOverlay::None => {}
         }
 
@@ -4241,76 +4656,92 @@ impl App {
                 self.screen = self.detail_screen_for_current();
             }
             KeyCode::Tab => {
-                self.pr_diff_files_focused = !self.pr_diff_files_focused;
+                self.pr_diff_focus = match self.pr_diff_focus {
+                    PrDiffFocus::Diff if self.pr_diff_files.is_empty() => PrDiffFocus::Comments,
+                    PrDiffFocus::Diff => PrDiffFocus::Files,
+                    PrDiffFocus::Files => PrDiffFocus::Comments,
+                    PrDiffFocus::Comments => PrDiffFocus::Diff,
+                };
+                if self.pr_diff_focus == PrDiffFocus::Comments {
+                    self.pr_comment_panel_state.select(Some(0));
+                }
             }
-            KeyCode::Enter if self.pr_diff_files_focused => {
-                self.pr_diff_files_focused = false;
+            KeyCode::Enter if self.pr_diff_focus == PrDiffFocus::Files => {
+                self.pr_diff_focus = PrDiffFocus::Diff;
             }
-            KeyCode::Char('j') | KeyCode::Down => {
-                if self.pr_diff_files_focused {
+            KeyCode::Enter if self.pr_diff_focus == PrDiffFocus::Comments => {
+                self.edit_selected_panel_note();
+            }
+            KeyCode::Char('j') | KeyCode::Down => match self.pr_diff_focus {
+                PrDiffFocus::Files => {
                     let max = self.pr_diff_files.len().saturating_sub(1);
                     let i = self.pr_diff_file_state.selected().unwrap_or(0);
                     self.jump_to_pr_diff_file((i + 1).min(max));
-                } else {
-                    self.move_pr_diff_cursor(1, 1);
                 }
-            }
-            KeyCode::Char('k') | KeyCode::Up => {
-                if self.pr_diff_files_focused {
+                PrDiffFocus::Comments => self.move_pr_comment_panel_selection(1),
+                PrDiffFocus::Diff => self.move_pr_diff_cursor(1, 1),
+            },
+            KeyCode::Char('k') | KeyCode::Up => match self.pr_diff_focus {
+                PrDiffFocus::Files => {
                     let i = self.pr_diff_file_state.selected().unwrap_or(0);
                     self.jump_to_pr_diff_file(i.saturating_sub(1));
-                } else {
-                    self.move_pr_diff_cursor(-1, 1);
                 }
-            }
+                PrDiffFocus::Comments => self.move_pr_comment_panel_selection(-1),
+                PrDiffFocus::Diff => self.move_pr_diff_cursor(-1, 1),
+            },
             KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                if self.pr_diff_files_focused {
+                if self.pr_diff_focus == PrDiffFocus::Files {
                     let max = self.pr_diff_files.len().saturating_sub(1);
                     let i = self.pr_diff_file_state.selected().unwrap_or(0);
                     self.jump_to_pr_diff_file((i + 5).min(max));
-                } else {
+                } else if self.pr_diff_focus == PrDiffFocus::Diff {
                     let step = (self.pr_diff_view_height / 2).max(1);
                     self.move_pr_diff_cursor(1, step);
                 }
             }
             KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                if self.pr_diff_files_focused {
+                if self.pr_diff_focus == PrDiffFocus::Files {
                     let i = self.pr_diff_file_state.selected().unwrap_or(0);
                     self.jump_to_pr_diff_file(i.saturating_sub(5));
-                } else {
+                } else if self.pr_diff_focus == PrDiffFocus::Diff {
                     let step = (self.pr_diff_view_height / 2).max(1);
                     self.move_pr_diff_cursor(-1, step);
                 }
             }
-            KeyCode::Char('g') => {
-                if self.pr_diff_files_focused {
-                    self.jump_to_pr_diff_file(0);
-                } else {
+            KeyCode::Char('g') => match self.pr_diff_focus {
+                PrDiffFocus::Files => self.jump_to_pr_diff_file(0),
+                PrDiffFocus::Comments => self.pr_comment_panel_state.select(Some(0)),
+                PrDiffFocus::Diff => {
                     self.pr_diff_cursor = self.first_commentable_line();
                     self.scroll_to_pr_diff_cursor();
+                    self.pr_comment_panel_state.select(Some(0));
                 }
-            }
-            KeyCode::Char('G') => {
-                if self.pr_diff_files_focused {
-                    self.jump_to_pr_diff_file(self.pr_diff_files.len().saturating_sub(1));
-                } else {
+            },
+            KeyCode::Char('G') => match self.pr_diff_focus {
+                PrDiffFocus::Files => self.jump_to_pr_diff_file(self.pr_diff_files.len().saturating_sub(1)),
+                PrDiffFocus::Comments => {
+                    let last = self.pr_diff_panel_entry_count().saturating_sub(1);
+                    self.pr_comment_panel_state.select(Some(last));
+                }
+                PrDiffFocus::Diff => {
                     self.pr_diff_cursor = self.last_commentable_line();
                     self.scroll_to_pr_diff_cursor();
+                    self.pr_comment_panel_state.select(Some(0));
                 }
-            }
-            KeyCode::Char('v') if self.pr_diff_files_focused => {
+            },
+            KeyCode::Char('v') if self.pr_diff_focus == PrDiffFocus::Files => {
                 self.toggle_pr_file_viewed().await?;
             }
-            KeyCode::Char('v') if !self.pr_diff_files_focused => {
+            KeyCode::Char('v') if self.pr_diff_focus == PrDiffFocus::Diff => {
                 self.pr_diff_visual_anchor = match self.pr_diff_visual_anchor {
                     Some(_) => None,
                     None => Some(self.pr_diff_cursor),
                 };
             }
-            KeyCode::Esc if !self.pr_diff_files_focused && self.pr_diff_visual_anchor.is_some() => {
+            KeyCode::Esc if self.pr_diff_focus == PrDiffFocus::Diff && self.pr_diff_visual_anchor.is_some() => {
                 self.pr_diff_visual_anchor = None;
             }
-            KeyCode::Char('c') if !self.pr_diff_files_focused => {
+            KeyCode::Char('c') if self.pr_diff_focus == PrDiffFocus::Diff => {
                 let (start, end) = match self.pr_diff_visual_anchor {
                     Some(anchor) => (anchor.min(self.pr_diff_cursor), anchor.max(self.pr_diff_cursor)),
                     None => (self.pr_diff_cursor, self.pr_diff_cursor),
@@ -4321,7 +4752,33 @@ impl App {
                 self.pr_comment_insert = true;
                 self.pr_diff_overlay = PrDiffOverlay::Comment;
             }
-            KeyCode::Char('D') if !self.pr_diff_files_focused => {
+            KeyCode::Char('a') if self.pr_diff_focus == PrDiffFocus::Diff => {
+                let (start, end) = match self.pr_diff_visual_anchor {
+                    Some(anchor) => (anchor.min(self.pr_diff_cursor), anchor.max(self.pr_diff_cursor)),
+                    None => (self.pr_diff_cursor, self.pr_diff_cursor),
+                };
+                self.pr_diff_visual_anchor = None;
+                self.pr_note_target = Some((start, end));
+                self.pr_note_input = TextArea::default();
+                self.pr_note_insert = true;
+                self.pr_note_editing = None;
+                self.pr_note_is_general = false;
+                self.pr_diff_overlay = PrDiffOverlay::Note;
+            }
+            KeyCode::Char('A') => {
+                self.pr_diff_visual_anchor = None;
+                self.pr_note_target = None;
+                self.pr_note_input = TextArea::default();
+                self.pr_note_insert = true;
+                self.pr_note_editing = None;
+                self.pr_note_is_general = true;
+                self.pr_diff_overlay = PrDiffOverlay::Note;
+            }
+            KeyCode::Char('n') => {
+                self.pr_notes_browser_state.select(Some(0));
+                self.pr_diff_overlay = PrDiffOverlay::AllNotes;
+            }
+            KeyCode::Char('D') if self.pr_diff_focus == PrDiffFocus::Diff => {
                 let cursor = self.pr_diff_cursor;
                 let idx = self.pr_diff_file_state.selected().unwrap_or(0);
                 let path = self.pr_diff_files.get(idx).map(|f| f.path.clone()).unwrap_or_default();
@@ -4330,6 +4787,10 @@ impl App {
                 }) {
                     self.pr_pending_comments.remove(pos);
                     self.status = Some("Pending comment removed".into());
+                } else if let Some(pos) = self.pr_diff_note_at_cursor() {
+                    self.diff_notes.remove(pos);
+                    let _ = diff_notes::save(&self.diff_notes);
+                    self.status = Some("Annotation removed".into());
                 }
             }
             KeyCode::Char('R') => {
@@ -4706,5 +5167,76 @@ mod word_wrap_tests {
     #[test]
     fn empty_text_yields_one_empty_line() {
         assert_eq!(word_wrap("", 78), vec![String::new()]);
+    }
+}
+
+#[cfg(test)]
+mod strip_html_comments_tests {
+    use super::strip_html_comments;
+
+    #[test]
+    fn removes_single_line_comment() {
+        assert_eq!(strip_html_comments("before <!-- hidden --> after"), "before  after");
+    }
+
+    #[test]
+    fn removes_multi_line_comment() {
+        let text = "Summary\n<!--\nPlease describe your changes here.\nThanks!\n-->\nDetails";
+        assert_eq!(strip_html_comments(text), "Summary\n\nDetails");
+    }
+
+    #[test]
+    fn removes_multiple_comments() {
+        assert_eq!(strip_html_comments("<!--a-->one<!--b-->two<!--c-->"), "onetwo");
+    }
+
+    #[test]
+    fn leaves_text_without_comments_untouched() {
+        assert_eq!(strip_html_comments("just plain text"), "just plain text");
+    }
+
+    #[test]
+    fn drops_unterminated_comment_to_end_of_string() {
+        assert_eq!(strip_html_comments("keep this <!-- never closed"), "keep this ");
+    }
+
+    #[test]
+    fn collapses_blank_lines_left_behind_by_a_removed_comment_block() {
+        // A common PR/issue template shape: a comment block on its own lines,
+        // surrounded by blank lines on either side. Stripping the comment
+        // leaves three consecutive blank lines, which should collapse to one.
+        let text = "Summary\n\n<!--\nPlease describe your changes here.\n-->\n\n\nDetails";
+        assert_eq!(strip_html_comments(text), "Summary\n\nDetails");
+    }
+
+    #[test]
+    fn collapses_pre_existing_blank_line_runs_unrelated_to_comments() {
+        assert_eq!(strip_html_comments("one\n\n\n\ntwo"), "one\n\ntwo");
+    }
+}
+
+#[cfg(test)]
+mod diff_line_positions_tests {
+    use super::compute_diff_line_positions;
+
+    /// A hunk header whose trailing context contains a `->` (e.g. a Python
+    /// function signature) must not have its old-line-number token
+    /// clobbered by that `->` also matching a `-` prefix scan.
+    #[test]
+    fn hunk_header_with_arrow_in_context_keeps_correct_line_numbers() {
+        let lines = vec![
+            "@@ -266,15 +275,28 @@ def add_max_valid_to_date(df: pl.DataFrame) -> pl.DataFrame:",
+            "context line",
+            "+added line",
+            "-removed line",
+        ];
+        let positions = compute_diff_line_positions(&lines);
+        assert!(positions[0].is_none());
+        assert_eq!(positions[1].unwrap().old_line, Some(266));
+        assert_eq!(positions[1].unwrap().new_line, Some(275));
+        assert_eq!(positions[2].unwrap().new_line, Some(276));
+        assert_eq!(positions[2].unwrap().old_line, None);
+        assert_eq!(positions[3].unwrap().old_line, Some(267));
+        assert_eq!(positions[3].unwrap().new_line, None);
     }
 }
