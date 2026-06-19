@@ -29,13 +29,13 @@ async fn main() -> Result<()> {
         }
     };
 
-    if cfg.repos.is_empty() {
-        eprintln!("ruminant: no repos configured. Add [[repos]] entries to your config.");
-        std::process::exit(1);
-    }
-
     let github = GitHubClient::new(cfg.github_token.clone())?;
-    let mut app = App::new(cfg.repos, github);
+    let mut app = App::new(cfg.repos, github, cfg.github_token.clone());
+    if app.repos.is_empty() {
+        // No repos yet: land on the Repos tab so the user can add some via the
+        // picker (press `e`) rather than exiting outright.
+        app.status = Some("No repos configured — press 'e' to add repositories.".into());
+    }
 
     let original_hook = panic::take_hook();
     panic::set_hook(Box::new(move |info| {
@@ -113,6 +113,15 @@ async fn run_app<B: Backend>(terminal: &mut Terminal<B>, app: &mut App) -> Resul
                 Ok(msg) => app.apply_disc_update(msg),
                 Err(TryRecvError::Empty) => { app.disc_refresh_rx = Some(rx); }
                 Err(TryRecvError::Disconnected) => { app.disc_loading = false; }
+            }
+        }
+
+        // Drain repo picker load result (non-blocking).
+        if let Some(mut rx) = app.repo_picker_rx.take() {
+            match rx.try_recv() {
+                Ok(msg) => app.apply_repo_picker_update(msg),
+                Err(TryRecvError::Empty) => { app.repo_picker_rx = Some(rx); }
+                Err(TryRecvError::Disconnected) => { app.repo_picker_loading = false; }
             }
         }
 

@@ -621,7 +621,7 @@ mod layout_sync_tests {
 
     fn make_app() -> App {
         let github = GitHubClient::new("token".into()).unwrap();
-        let mut app = App::new(vec![RepoConfig { owner: "o".into(), name: "r".into(), project_number: None }], github);
+        let mut app = App::new(vec![RepoConfig { owner: "o".into(), name: "r".into(), project_number: None }], github, "token".into());
         app.current_issue = Some(Issue {
             number: 1,
             title: "Test PR".into(),

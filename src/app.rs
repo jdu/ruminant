@@ -568,6 +568,20 @@ pub enum DiscRefreshUpdate {
     Error(String),
 }
 
+/// Result of the background fetch of all repositories the user can access.
+pub enum RepoPickerUpdate {
+    Done(Vec<AccessibleRepo>),
+    Error(String),
+}
+
+/// A row in the repo picker list: either an organisation header or a repo
+/// (carrying its index into `repo_picker_filtered`). Headers are skipped during
+/// selection navigation.
+pub enum PickerRow {
+    Header(String),
+    Repo(usize),
+}
+
 /// View/filter modes for the issue list.
 #[derive(Debug, Clone, PartialEq)]
 pub enum IssueFilterMode {
@@ -927,11 +941,28 @@ pub struct App {
     /// prompt is up — reachable from both the Work tab list and Task Detail.
     pub confirm_delete_task: Option<usize>,
 
+    // Repo picker overlay (add/remove configured repositories)
+    /// The GitHub PAT, kept here (separate from the opaque `GitHubClient`) so
+    /// `commit_repo_picker` can rewrite config.toml without re-reading the token.
+    pub config_token: String,
+    pub repo_picker_active: bool,
+    pub repo_picker_loading: bool,
+    pub repo_picker_rx: Option<mpsc::Receiver<RepoPickerUpdate>>,
+    pub repo_picker_all: Vec<AccessibleRepo>,
+    pub repo_picker_filtered: Vec<usize>,
+    pub repo_picker_selected: HashSet<String>,
+    pub repo_picker_query: String,
+    pub repo_picker_list_state: ListState,
+    pub repo_picker_error: Option<String>,
+    /// Distinct owners (orgs + personal) plus a leading "All" entry.
+    pub repo_picker_orgs: Vec<String>,
+    pub repo_picker_org_idx: usize,
+
     pub github: GitHubClient,
 }
 
 impl App {
-    pub fn new(repos: Vec<RepoConfig>, github: GitHubClient) -> Self {
+    pub fn new(repos: Vec<RepoConfig>, github: GitHubClient, github_token: String) -> Self {
         let mut repo_list_state = ListState::default();
         if !repos.is_empty() {
             repo_list_state.select(Some(0));
@@ -1064,6 +1095,18 @@ impl App {
             task_annotation_input: TextArea::default(),
             task_status_modal_state: ListState::default(),
             confirm_delete_task: None,
+            config_token: github_token,
+            repo_picker_active: false,
+            repo_picker_loading: false,
+            repo_picker_rx: None,
+            repo_picker_all: vec![],
+            repo_picker_filtered: vec![],
+            repo_picker_selected: HashSet::new(),
+            repo_picker_query: String::new(),
+            repo_picker_list_state: ListState::default(),
+            repo_picker_error: None,
+            repo_picker_orgs: vec![],
+            repo_picker_org_idx: 0,
             github,
         }
     }
@@ -1942,6 +1985,9 @@ impl App {
     // ── Screen handlers ───────────────────────────────────────────────────────
 
     async fn handle_work(&mut self, key: KeyEvent) -> Result<()> {
+        if self.repo_picker_active {
+            return self.handle_repo_picker(key).await;
+        }
         if self.confirm_delete_task.is_some() {
             return self.handle_confirm_delete_task(key).await;
         }
@@ -2136,6 +2182,7 @@ impl App {
             KeyCode::Char('G') => self
                 .repo_list_state
                 .select(Some(self.repos.len().saturating_sub(1))),
+            KeyCode::Char('e') => self.open_repo_picker(),
             KeyCode::Enter => {
                 if let Some(i) = self.repo_list_state.selected() {
                     self.selected_repo = i;
@@ -2146,6 +2193,243 @@ impl App {
             }
             _ => {}
         }
+        Ok(())
+    }
+
+    // ── Repo picker overlay ───────────────────────────────────────────────────
+
+    /// Open the picker, seed selections from the current config, and kick off a
+    /// background fetch (cached across opens unless empty).
+    fn open_repo_picker(&mut self) {
+        self.repo_picker_active = true;
+        self.repo_picker_error = None;
+        self.repo_picker_query.clear();
+        self.repo_picker_org_idx = 0;
+        self.repo_picker_selected = self.repos.iter().map(|r| r.full_name()).collect();
+        if self.repo_picker_all.is_empty() {
+            self.start_repo_picker_load();
+        } else {
+            self.recompute_picker_filter();
+        }
+    }
+
+    pub fn start_repo_picker_load(&mut self) {
+        let (tx, rx) = mpsc::channel::<RepoPickerUpdate>(4);
+        self.repo_picker_rx = Some(rx);
+        self.repo_picker_loading = true;
+        self.repo_picker_error = None;
+        let github = self.github.clone();
+        tokio::spawn(async move {
+            match github.list_accessible_repos().await {
+                Ok(repos) => {
+                    let _ = tx.send(RepoPickerUpdate::Done(repos)).await;
+                }
+                Err(e) => {
+                    let _ = tx.send(RepoPickerUpdate::Error(e.to_string())).await;
+                }
+            }
+        });
+    }
+
+    pub fn apply_repo_picker_update(&mut self, update: RepoPickerUpdate) {
+        match update {
+            RepoPickerUpdate::Done(repos) => {
+                self.repo_picker_all = repos;
+                // Distinct owners in first-seen (server-sorted) order, with a
+                // leading "All" entry for browsing across every org.
+                let mut orgs: Vec<String> = vec!["All".to_string()];
+                for r in &self.repo_picker_all {
+                    if !orgs.iter().any(|o| o == &r.owner.login) {
+                        orgs.push(r.owner.login.clone());
+                    }
+                }
+                self.repo_picker_orgs = orgs;
+                self.repo_picker_org_idx = 0;
+                self.repo_picker_loading = false;
+                self.recompute_picker_filter();
+            }
+            RepoPickerUpdate::Error(e) => {
+                self.repo_picker_error = Some(e);
+                self.repo_picker_loading = false;
+            }
+        }
+    }
+
+    /// Recompute `repo_picker_filtered` from the active org + query, then snap the
+    /// selection onto the first repo row.
+    pub fn recompute_picker_filter(&mut self) {
+        let q = self.repo_picker_query.to_lowercase();
+        let org = self.repo_picker_orgs.get(self.repo_picker_org_idx).cloned();
+        // `repo_picker_orgs[0]` is always the synthetic "All" sentinel (see
+        // apply_repo_picker_update); a real owner login of "All" would collide,
+        // but that's vanishingly unlikely and only affects org-scoping, not data.
+        let all_orgs = matches!(org.as_deref(), Some("All") | None);
+        self.repo_picker_filtered = self
+            .repo_picker_all
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| all_orgs || Some(&r.owner.login) == org.as_ref())
+            .filter(|(_, r)| q.is_empty() || r.full_name.to_lowercase().contains(&q))
+            .map(|(i, _)| i)
+            .collect();
+        self.select_first_picker_repo();
+    }
+
+    /// Build the displayed rows: an org header whenever the owner changes,
+    /// followed by its repos. Owner headers are omitted when a single org is
+    /// already selected (the header would be redundant).
+    pub fn build_picker_rows(&self) -> Vec<PickerRow> {
+        let single_org = self
+            .repo_picker_orgs
+            .get(self.repo_picker_org_idx)
+            .map(|o| o != "All")
+            .unwrap_or(false);
+        let mut rows = Vec::new();
+        let mut last_owner: Option<&str> = None;
+        for (pos, &repo_idx) in self.repo_picker_filtered.iter().enumerate() {
+            let r = &self.repo_picker_all[repo_idx];
+            if !single_org && last_owner != Some(r.owner.login.as_str()) {
+                rows.push(PickerRow::Header(r.owner.login.clone()));
+                last_owner = Some(r.owner.login.as_str());
+            }
+            rows.push(PickerRow::Repo(pos));
+        }
+        rows
+    }
+
+    /// Move the list selection onto the first repo row (skipping a leading header).
+    fn select_first_picker_repo(&mut self) {
+        let rows = self.build_picker_rows();
+        let idx = rows.iter().position(|r| matches!(r, PickerRow::Repo(_)));
+        self.repo_picker_list_state.select(idx);
+    }
+
+    /// Step the selection by `delta` rows, skipping header rows.
+    fn move_picker_selection(&mut self, delta: isize) {
+        let rows = self.build_picker_rows();
+        if rows.is_empty() {
+            self.repo_picker_list_state.select(None);
+            return;
+        }
+        let cur = self.repo_picker_list_state.selected().unwrap_or(0) as isize;
+        let mut i = cur;
+        loop {
+            let next = i + delta;
+            if next < 0 || next >= rows.len() as isize {
+                break; // hit an edge; keep current
+            }
+            i = next;
+            if matches!(rows[i as usize], PickerRow::Repo(_)) {
+                self.repo_picker_list_state.select(Some(i as usize));
+                return;
+            }
+        }
+    }
+
+    fn toggle_selected_picker_repo(&mut self) {
+        let rows = self.build_picker_rows();
+        let Some(sel) = self.repo_picker_list_state.selected() else { return };
+        let Some(PickerRow::Repo(pos)) = rows.get(sel) else { return };
+        let Some(&repo_idx) = self.repo_picker_filtered.get(*pos) else { return };
+        let full_name = self.repo_picker_all[repo_idx].full_name.clone();
+        if !self.repo_picker_selected.remove(&full_name) {
+            self.repo_picker_selected.insert(full_name);
+        }
+    }
+
+    fn close_repo_picker(&mut self) {
+        self.repo_picker_active = false;
+        self.repo_picker_query.clear();
+    }
+
+    async fn handle_repo_picker(&mut self, key: KeyEvent) -> Result<()> {
+        use crossterm::event::KeyModifiers;
+        // Ctrl+s saves.
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('s') {
+            self.commit_repo_picker()?;
+            self.close_repo_picker();
+            return Ok(());
+        }
+        match key.code {
+            KeyCode::Esc => self.close_repo_picker(),
+            KeyCode::Down => self.move_picker_selection(1),
+            KeyCode::Up => self.move_picker_selection(-1),
+            KeyCode::Char('n') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.move_picker_selection(1)
+            }
+            KeyCode::Char('p') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.move_picker_selection(-1)
+            }
+            KeyCode::Left => {
+                if !self.repo_picker_orgs.is_empty() {
+                    self.repo_picker_org_idx = (self.repo_picker_org_idx
+                        + self.repo_picker_orgs.len()
+                        - 1)
+                        % self.repo_picker_orgs.len();
+                    self.recompute_picker_filter();
+                }
+            }
+            KeyCode::Right => {
+                if !self.repo_picker_orgs.is_empty() {
+                    self.repo_picker_org_idx =
+                        (self.repo_picker_org_idx + 1) % self.repo_picker_orgs.len();
+                    self.recompute_picker_filter();
+                }
+            }
+            KeyCode::Char(' ') | KeyCode::Enter => self.toggle_selected_picker_repo(),
+            KeyCode::Backspace => {
+                self.repo_picker_query.pop();
+                self.recompute_picker_filter();
+            }
+            KeyCode::Char(c) => {
+                self.repo_picker_query.push(c);
+                self.recompute_picker_filter();
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Map the toggled selections back to `Vec<RepoConfig>`, preserving the
+    /// `project_number` of repos already configured, and persist to disk.
+    fn commit_repo_picker(&mut self) -> Result<()> {
+        let existing: HashMap<String, RepoConfig> =
+            self.repos.iter().map(|r| (r.full_name(), r.clone())).collect();
+
+        let mut new_repos: Vec<RepoConfig> = Vec::new();
+        // Selected repos present in the fetched list, in stable sorted order.
+        for ar in &self.repo_picker_all {
+            if self.repo_picker_selected.contains(&ar.full_name) {
+                match existing.get(&ar.full_name) {
+                    Some(prev) => new_repos.push(prev.clone()),
+                    None => new_repos.push(RepoConfig {
+                        owner: ar.owner.login.clone(),
+                        name: ar.name.clone(),
+                        project_number: None,
+                    }),
+                }
+            }
+        }
+        // Keep selected repos that weren't in the fetched list (lost access /
+        // page cap) so they're never silently dropped.
+        for (fname, cfg) in &existing {
+            if self.repo_picker_selected.contains(fname)
+                && !self.repo_picker_all.iter().any(|a| &a.full_name == fname)
+            {
+                new_repos.push(cfg.clone());
+            }
+        }
+
+        self.repos = new_repos;
+        self.repo_list_state.select(if self.repos.is_empty() {
+            None
+        } else {
+            let cur = self.repo_list_state.selected().unwrap_or(0);
+            Some(cur.min(self.repos.len() - 1))
+        });
+
+        crate::config::save_config(&self.repos, &self.config_token)?;
+        self.status = Some(format!("Saved {} repositories", self.repos.len()));
         Ok(())
     }
 

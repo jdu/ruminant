@@ -10,6 +10,27 @@ pub struct SubIssuesSummary {
     pub percent_completed: u64,
 }
 
+/// A repository the authenticated user has access to, from `GET /user/repos`.
+/// Only the fields the picker needs are deserialized.
+#[derive(Debug, Clone, Deserialize)]
+pub struct AccessibleRepo {
+    pub name: String,
+    pub full_name: String,
+    #[serde(default)]
+    pub private: bool,
+    #[serde(default)]
+    pub archived: bool,
+    pub owner: RepoOwner,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct RepoOwner {
+    /// Org or user login — the grouping key in the picker.
+    pub login: String,
+    #[serde(rename = "type", default)]
+    pub kind: String,
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Issue {
     pub number: u64,
