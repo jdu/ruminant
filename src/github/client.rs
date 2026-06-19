@@ -1007,6 +1007,34 @@ impl GitHubClient {
         }
         Ok(resp.json().await?)
     }
+
+    /// List every repository the authenticated user has access to (own,
+    /// collaborator, and organization-member), across all pages. Sorted by
+    /// `full_name` so results are already grouped by owner.
+    pub async fn list_accessible_repos(&self) -> Result<Vec<AccessibleRepo>> {
+        const MAX_PAGES: u64 = 50; // safety cap (~5000 repos)
+        let mut out: Vec<AccessibleRepo> = Vec::new();
+        let mut page = 1u64;
+        loop {
+            let url = format!(
+                "https://api.github.com/user/repos?affiliation=owner,collaborator,organization_member&per_page=100&sort=full_name&page={}",
+                page
+            );
+            let resp = self.client.get(&url).send().await?;
+            let has_next = link_has_next(&resp);
+            let status = resp.status();
+            if !status.is_success() {
+                anyhow::bail!("List repos failed {}: {}", status, resp.text().await?);
+            }
+            let mut batch: Vec<AccessibleRepo> = resp.json().await?;
+            out.append(&mut batch);
+            if !has_next || page >= MAX_PAGES {
+                break;
+            }
+            page += 1;
+        }
+        Ok(out)
+    }
 }
 
 fn link_has_next(resp: &Response) -> bool {

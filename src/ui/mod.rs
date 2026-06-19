@@ -10,6 +10,7 @@ mod issue_list;
 mod modals;
 mod pr_detail;
 mod pr_diff;
+mod repo_picker;
 mod repo_select;
 mod task_detail;
 mod thread_view;

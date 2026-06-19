@@ -10,6 +10,7 @@ use crate::app::{App, HomeTab, TaskDetailOverlay, WorkListRow};
 use crate::tasks::TaskStatus;
 use crate::ui::common::{base_layout, centered_rect_fixed, label_span, render_status_bar, render_title_bar};
 use crate::ui::modals::render_confirm_delete_task_modal;
+use crate::ui::repo_picker::render_repo_picker;
 use crate::ui::repo_select::render_repos_tab;
 use crate::ui::task_detail::render_annotation_overlay;
 
@@ -61,7 +62,7 @@ pub(crate) fn render_work_screen(frame: &mut Frame, app: &App) {
         HomeTab::Repos => {
             render_title_bar(frame, title_area, "Select a repository", "");
             render_repos_tab(frame, app, content_area);
-            render_status_bar(frame, status_area, "j/k navigate  Enter select  Tab switch  ? help  q quit", app);
+            render_status_bar(frame, status_area, "j/k navigate  Enter select  e edit repos  Tab switch  ? help  q quit", app);
         }
         HomeTab::Work => {
             render_title_bar(frame, title_area, "Work", "");
@@ -144,6 +145,9 @@ pub(crate) fn render_work_screen(frame: &mut Frame, app: &App) {
         }
     }
 
+    if app.repo_picker_active {
+        render_repo_picker(frame, app);
+    }
     if app.new_task_active {
         render_new_task_overlay(frame, app);
     }
